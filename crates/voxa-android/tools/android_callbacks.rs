@@ -1,6 +1,7 @@
-//! Android framework callbacks must belong to JVM classes. Emit three tiny
+//! Android framework callbacks must belong to JVM classes. Emit four tiny
 //! class files containing native declarations, then let the SDK's d8 package
-//! them. All capture, permission and service logic lives in projection.rs.
+//! them. All capture, permission and service logic lives in projection.rs
+//! (sharing the screen) and background.rs (Voxa in the background).
 use std::{env, fs, io, path::Path};
 fn word(buf: &mut Vec<u8>, n: u16) {
     buf.extend(n.to_be_bytes());
@@ -93,6 +94,13 @@ fn main() -> io::Result<()> {
     class_file(
         dir,
         "ProjectionService",
+        "android/app/Service",
+        &[("onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;"), ("onStartCommand", "(Landroid/content/Intent;II)I"), ("onDestroy", "()V")],
+        true,
+    )?;
+    class_file(
+        dir,
+        "BackgroundService",
         "android/app/Service",
         &[("onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;"), ("onStartCommand", "(Landroid/content/Intent;II)I"), ("onDestroy", "()V")],
         true,

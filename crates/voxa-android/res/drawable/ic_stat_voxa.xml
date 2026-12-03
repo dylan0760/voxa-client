@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Voxa's sound bars on their own, for the status bar: Android draws notification icons
+     from their shape only, so the square app icon would be a white block there. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2.5,9h2.6v6h-2.6z M6.6,6.5h2.6v11h-2.6z M10.7,3h2.6v18h-2.6z M14.8,6.5h2.6v11h-2.6z M18.9,9h2.6v6h-2.6z" />
+</vector>

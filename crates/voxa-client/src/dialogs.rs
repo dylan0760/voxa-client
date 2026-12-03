@@ -99,6 +99,8 @@ pub struct OptionsDlg {
     pub max_fps: u32,
     pub timestamps: bool,
     pub tray: bool,
+    /// Android: keep Voxa connected while it is not on screen.
+    pub run_in_background: bool,
     pub link_previews: bool,
     pub auto_away: bool,
     pub join_channel: bool,
@@ -614,6 +616,7 @@ fn options_dlg(s: &Settings) -> OptionsDlg {
         max_fps: s.max_fps,
         timestamps: s.show_timestamps,
         tray: s.minimize_to_tray,
+        run_in_background: s.run_in_background,
         link_previews: s.link_previews,
         auto_away: s.auto_away,
         join_channel: s.join_channel,
@@ -1277,21 +1280,36 @@ fn options_dialog(app: &mut VoxaApp, ctx: &egui::Context) {
                                 .on_hover_text(t!("After the time the server's admin chose (10 minutes by default) without keyboard, mouse or talking. Coming back sets you online again."));
                         });
                     });
-                    form_row(ui, t!("System tray:"), |ui| {
-                        ui.vertical(|ui| {
-                            ui.checkbox(&mut d.tray, t!("Minimize to the system tray when the window is closed (✕)"));
-                            // Test profiles (VOXA_CONFIG_DIR) would point Windows at the wrong settings.
-                            let profile = std::env::var_os("VOXA_CONFIG_DIR").is_some();
-                            ui.add_enabled(!profile, egui::Checkbox::new(&mut d.autostart, t!("Start Voxa when I sign in to Windows")))
-                                .on_hover_text(t!("Voxa starts hidden in the system tray (with the tray turned off, the window opens)."))
-                                .on_disabled_hover_text(t!("Not available for a custom profile (VOXA_CONFIG_DIR)."));
-                            ui.label(
-                                RichText::new(t!("Voxa keeps running in the notification area so you stay connected. Right-click the tray icon to quit."))
-                                    .small()
-                                    .weak(),
-                            );
+                    // Android has no tray and no sign-in to start with: there, Voxa can stay
+                    // connected while it is not on screen.
+                    if cfg!(target_os = "android") {
+                        form_row(ui, t!("Background:"), |ui| {
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut d.run_in_background, t!("Keep Voxa running in the background"));
+                                ui.label(
+                                    RichText::new(t!("You stay connected and can talk and listen while another app is on screen or the screen is off. Android shows a notification the whole time. Video waits until you are back. This uses more battery."))
+                                        .small()
+                                        .weak(),
+                                );
+                            });
                         });
-                    });
+                    } else {
+                        form_row(ui, t!("System tray:"), |ui| {
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut d.tray, t!("Minimize to the system tray when the window is closed (✕)"));
+                                // Test profiles (VOXA_CONFIG_DIR) would point Windows at the wrong settings.
+                                let profile = std::env::var_os("VOXA_CONFIG_DIR").is_some();
+                                ui.add_enabled(!profile, egui::Checkbox::new(&mut d.autostart, t!("Start Voxa when I sign in to Windows")))
+                                    .on_hover_text(t!("Voxa starts hidden in the system tray (with the tray turned off, the window opens)."))
+                                    .on_disabled_hover_text(t!("Not available for a custom profile (VOXA_CONFIG_DIR)."));
+                                ui.label(
+                                    RichText::new(t!("Voxa keeps running in the notification area so you stay connected. Right-click the tray icon to quit."))
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                        });
+                    }
                     form_row(ui, t!("Updates:"), |ui| {
                         ui.vertical(|ui| {
                             ui.checkbox(&mut d.auto_update, t!("Automatically check GitHub for new versions"));
@@ -1356,6 +1374,11 @@ fn options_dialog(app: &mut VoxaApp, ctx: &egui::Context) {
         app.settings.max_fps = d.max_fps;
         app.settings.show_timestamps = d.timestamps;
         app.settings.minimize_to_tray = d.tray;
+        #[cfg(target_os = "android")]
+        if d.run_in_background && !app.settings.run_in_background {
+            crate::mobile::ask_notifications();
+        }
+        app.settings.run_in_background = d.run_in_background;
         app.settings.link_previews = d.link_previews;
         app.settings.auto_away = d.auto_away;
         app.settings.join_channel = d.join_channel;
@@ -2849,6 +2872,12 @@ fn chat_dialogs(app: &mut VoxaApp, ctx: &egui::Context) {
     }
 }
 
+/// The original projects, linked from About (the license asks forks to keep them).
+const SOURCE_LINKS: [(&str, &str); 2] = [
+    ("Original Voxa client source", "https://github.com/dylan0760/voxa-client"),
+    ("Original Voxa server source", "https://github.com/dylan0760/voxa-server"),
+];
+
 fn small_dialogs(app: &mut VoxaApp, ctx: &egui::Context) {
     // Channel password.
     if let Some((ch, mut pw)) = app.dlg.channel_password.take() {
@@ -3255,8 +3284,13 @@ fn small_dialogs(app: &mut VoxaApp, ctx: &egui::Context) {
             ui.label(t!("• Screen / application sharing relayed by the server"));
             ui.add_space(6.0);
             ui.label(RichText::new("Voxa Non-Commercial License 1.0").weak());
-            ui.hyperlink_to("Original Voxa client source", "https://github.com/dylan0760/voxa-client");
-            ui.hyperlink_to("Original Voxa server source", "https://github.com/dylan0760/voxa-server");
+            // Opened by Voxa itself, like links in chat: eframe is built without its own
+            // link opener, so egui's hyperlinks would do nothing.
+            for (label, url) in SOURCE_LINKS {
+                if ui.link(label).on_hover_text(url).clicked() {
+                    crate::markdown::open_link(url);
+                }
+            }
             if let Some(gpu) = crate::gpu::adapter_info() {
                 ui.label(RichText::new(tf!("Graphics: {gpu}"; gpu = gpu)).weak());
             }

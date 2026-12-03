@@ -59,6 +59,35 @@ pub fn server_text(s: &str) -> String {
     }
 }
 
+/// A text for Android itself to show (a notification), in the chosen language. Android
+/// lays out right-to-left text on its own, so it gets the text as it is in the translation
+/// file: what `t!` gives is reordered for Voxa's own drawing.
+#[cfg(target_os = "android")]
+pub fn system_text(english: &'static str) -> String {
+    let code = voxa_proto::i18n::current();
+    if !voxa_proto::i18n::lang(code).is_some_and(|l| l.rtl) {
+        return voxa_proto::i18n::tr(english).to_string();
+    }
+    // The few texts asked for are kept, so the file is only read once for each.
+    static PLAIN: parking_lot::Mutex<(&str, Vec<(&str, String)>)> = parking_lot::Mutex::new(("", Vec::new()));
+    let mut plain = PLAIN.lock();
+    if plain.0 != code {
+        *plain = (code, Vec::new());
+    }
+    if let Some((_, text)) = plain.1.iter().find(|(k, _)| *k == english) {
+        return text.clone();
+    }
+    let text = file_text(code, english).unwrap_or_else(|| english.to_string());
+    plain.1.push((english, text.clone()));
+    text
+}
+
+/// The translation of a text as it is written in a language's file.
+#[cfg(any(target_os = "android", test))]
+fn file_text(code: &str, english: &str) -> Option<String> {
+    voxa_proto::i18n::json(code).map(voxa_proto::i18n::parse).and_then(|mut texts| texts.remove(english))
+}
+
 /// Right-to-left text (Arabic, Persian, Urdu) prepared for egui's left-to-right run layout:
 /// `unicode-bidi` puts runs in visual left-to-right order, and within each RTL run words
 /// are ordered right-to-left while keeping each Arabic word's characters in logical order
@@ -244,5 +273,21 @@ mod tests {
         assert_eq!(shape("النافذة (×)"), "(×) النافذة");
         // Pure Latin / numbers keep their order.
         assert_eq!(shape("Voxa 1.38"), "Voxa 1.38");
+    }
+
+    /// What Android shows (the notification of Voxa in the background) must be the text of
+    /// the file: the reordered copy would read backwards there.
+    #[test]
+    fn texts_for_the_system_keep_their_reading_order() {
+        for l in voxa_proto::i18n::LANGS.iter().filter(|l| l.rtl) {
+            for key in ["📶 Voice Connected", "🌐 Connected", "Not in a channel / {srv}", "Disconnect", "Voice"] {
+                let text = file_text(l.code, key).unwrap_or_else(|| panic!("{}: no text for {key:?}", l.code));
+                assert!(text.chars().any(is_arabic_script), "{}: {key:?} is not translated", l.code);
+            }
+            let title = file_text(l.code, "📶 Voice Connected").unwrap();
+            assert_ne!(shape(&title), title, "{}: the drawing copy differs, so it is not the one to hand over", l.code);
+        }
+        assert_eq!(file_text("de", "Disconnect").as_deref(), Some("Trennen"));
+        assert_eq!(file_text("en", "Disconnect"), None);
     }
 }

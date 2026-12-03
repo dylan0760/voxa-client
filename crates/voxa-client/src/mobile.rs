@@ -116,7 +116,9 @@ pub(crate) fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-    let r = f(&mut env, &activity);
+    // In a frame of its own, which lets go of the Java objects the call made: Voxa's main
+    // thread never returns to Java, so they would otherwise pile up for as long as it runs.
+    let r = env.with_local_frame(32, |env| f(env, &activity));
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_describe();
         let _ = env.exception_clear();
@@ -170,6 +172,14 @@ pub fn ask_startup_permissions() {
     }
     if !want.is_empty() {
         request_permissions(&want);
+    }
+}
+
+/// Asks for notifications (Android 13+) if Voxa may not show any yet. The one of Voxa in
+/// the background says where you are connected and has the Disconnect button.
+pub fn ask_notifications() {
+    if sdk_int() >= 33 && !has_permission(NOTIFICATIONS) {
+        request_permissions(&[NOTIFICATIONS]);
     }
 }
 
@@ -472,6 +482,12 @@ pub fn to_background() {
         env.call_method(act, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)])?;
         Ok(())
     });
+}
+
+/// Android has taken Voxa's screen down for good (it was swiped away from the recent apps,
+/// or Android is building it anew): this run of Voxa can show nothing any more.
+pub fn activity_gone() -> bool {
+    with_env(|env, act| env.call_method(act, "isDestroyed", "()Z", &[])?.z()).unwrap_or(false)
 }
 
 /// The voxa:// link Voxa was opened with (from a web page), if any.

@@ -338,6 +338,9 @@ pub struct Settings {
     pub ducked_users: HashMap<String, HashSet<String>>,
     /// Closing the window hides Voxa to the system tray instead of quitting.
     pub minimize_to_tray: bool,
+    /// Android: stay connected (and in voice) while another app is on screen or the screen
+    /// is off, with a notification the whole time (1.41.0+).
+    pub run_in_background: bool,
     /// Check GitHub for new releases at startup and every 12 hours.
     pub auto_update: bool,
     /// Most recently used emoji (picker "recent" tab).
@@ -394,6 +397,7 @@ impl Default for Settings {
             client_volumes: HashMap::new(),
             ducked_users: HashMap::new(),
             minimize_to_tray: true,
+            run_in_background: false,
             auto_update: true,
             recent_emoji: Vec::new(),
             link_previews: true,

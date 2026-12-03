@@ -191,7 +191,7 @@ pub extern "system" fn Java_io_github_dylan0760_voxa_ProjectionService_onBind(_:
 fn foreground(e: &mut JNIEnv, svc: &JObject) -> Result<()> {
     let mgr = service(e, svc, "notification")?;
     let id = e.new_string(CHANNEL)?;
-    let name = e.new_string("Screen sharing")?;
+    let name = e.new_string(crate::i18n::system_text("Screen sharing"))?;
     let channel = e.new_object(
         "android/app/NotificationChannel",
         "(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
@@ -203,10 +203,9 @@ fn foreground(e: &mut JNIEnv, svc: &JObject) -> Result<()> {
         "(Landroid/content/Context;Ljava/lang/String;)V",
         &[JValue::Object(svc), JValue::Object(&id)],
     )?;
-    let info = e.call_method(svc, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[])?.l()?;
-    let icon = e.get_field(info, "icon", "I")?.i()?;
+    let icon = crate::background::small_icon(e, svc)?;
     e.call_method(&builder, "setSmallIcon", "(I)Landroid/app/Notification$Builder;", &[JValue::Int(icon)])?;
-    let title = e.new_string("Voxa is sharing your screen")?;
+    let title = e.new_string(crate::i18n::system_text("🔴 You are sharing your screen"))?;
     e.call_method(&builder, "setContentTitle", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;", &[JValue::Object(&title)])?;
     let notice = e.call_method(builder, "build", "()Landroid/app/Notification;", &[])?.l()?;
     e.call_method(svc, "startForeground", "(ILandroid/app/Notification;)V", &[JValue::Int(81), JValue::Object(&notice)])?;

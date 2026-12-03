@@ -1432,6 +1432,34 @@ fn server_column(app: &mut VoxaApp, ui: &mut Ui) {
     });
 }
 
+/// The padlock shown after "Voice Connected", and the gap before it.
+const LOCK: &str = "🔒";
+const LOCK_GAP: f32 = 4.0;
+
+/// The first line of the voice card: its title and, in a channel, a small padlock right
+/// after it - voice is always encrypted. `lock_w` is the room the padlock takes (with its
+/// gap), 0 for none. Returns where the two ended up.
+fn voice_title(ui: &mut Ui, title: &str, lock_w: f32) -> (egui::Response, Option<egui::Response>) {
+    // A row as high as its text (`ui.horizontal` is at least as high as a button, which is
+    // finger-sized on phones).
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = LOCK_GAP;
+        // The padlock keeps its place: a long title is cut short before it.
+        let room = (ui.available_width() - lock_w).max(20.0);
+        let shown = ui
+            .allocate_ui_with_layout(egui::vec2(room, 0.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(title).color(GREEN).strong()).truncate())
+            })
+            .inner;
+        let lock = (lock_w > 0.0).then(|| {
+            ui.label(RichText::new(LOCK).small().color(GREEN))
+                .on_hover_text(t!("Voice and video are encrypted between every member and the server (like all Voxa traffic)"))
+        });
+        (shown, lock)
+    })
+    .inner
+}
+
 fn self_panel(s: &Session, shared: &crate::audio::VoiceShared, settings: &Settings, ui: &mut Ui, a: &mut Vec<Action>) {
     let t = theme();
     let me = s.me().cloned();
@@ -1486,10 +1514,12 @@ fn self_panel(s: &Session, shared: &crate::audio::VoiceShared, settings: &Settin
         let body = egui::TextStyle::Body.resolve(ui.style());
         let width = |text: &str, font: FontId| ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x;
         let buttons_w = n as f32 * (30.0 + gap) + width(&ping, small.clone()) + gap;
-        let text_w = width(title, body).max(width(&sub, small));
+        // In a channel: a padlock after "Voice Connected", because voice is always encrypted.
+        let lock_w = if in_channel { width(LOCK, small.clone()) + LOCK_GAP } else { 0.0 };
+        let text_w = (width(title, body) + lock_w).max(width(&sub, small));
         let status = |ui: &mut Ui| {
             ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(title).color(GREEN).strong()).truncate());
+                voice_title(ui, title, lock_w);
                 ui.add(egui::Label::new(RichText::new(&sub).small().color(t.dim)).truncate()).on_hover_text(tf!("{sub}
 {ping} voice ping"; sub = sub, ping = ping));
             });
@@ -5086,5 +5116,62 @@ mod input_tests {
         let sent = frame(&ctx, &mut text, vec![key(Key::Enter, Modifiers::NONE)]);
         assert!(sent, "Enter must send");
         assert_eq!(text, "hello\nworld", "Enter must not add a line");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    struct TitleRow {
+        /// How far a plain title moves the next line down, and how far the row does.
+        plain: f32,
+        row: f32,
+        title: egui::Rect,
+        lock: egui::Rect,
+        column: egui::Rect,
+    }
+
+    /// The voice card's title with its padlock in a column `width` wide, with the
+    /// finger-sized controls of the phone layout.
+    fn title_row(width: f32, title: &str) -> TitleRow {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|st| st.spacing.interact_size = egui::vec2(44.0, 36.0));
+        let mut found = None;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                let column = ui.max_rect();
+                let top = ui.cursor().top();
+                ui.add(egui::Label::new(RichText::new(title).color(GREEN).strong()).truncate());
+                let plain = ui.cursor().top() - top;
+                let small = egui::TextStyle::Small.resolve(ui.style());
+                let lock_w = ui.painter().layout_no_wrap(LOCK.to_string(), small, Color32::WHITE).size().x + LOCK_GAP;
+                let top = ui.cursor().top();
+                let (shown, lock) = voice_title(ui, title, lock_w);
+                let row = ui.cursor().top() - top;
+                found = Some(TitleRow { plain, row, title: shown.rect, lock: lock.expect("a padlock").rect, column });
+            });
+        });
+        out.drop_without_applying_deltas();
+        found.expect("the row was laid out")
+    }
+
+    #[test]
+    fn padlock_follows_the_title_on_a_line_of_its_height() {
+        let r = title_row(320.0, "📶 Voice Connected");
+        assert!((r.row - r.plain).abs() < 1.0, "the row is as high as a line of text: {} vs {}", r.row, r.plain);
+        assert!((r.lock.left() - r.title.right() - LOCK_GAP).abs() < 1.0, "right after the title: {:?} then {:?}", r.title, r.lock);
+        assert!((r.lock.center().y - r.title.center().y).abs() < 1.5, "on the title's line: {:?} and {:?}", r.title, r.lock);
+        assert!(r.lock.width() > 4.0 && r.lock.right() <= r.column.right());
+    }
+
+    #[test]
+    fn padlock_stays_when_the_title_is_cut_short() {
+        let long = "📶 Sprachverbindung hergestellt und verschlüsselt";
+        let (wide, narrow) = (title_row(600.0, long), title_row(120.0, long));
+        assert!(narrow.title.width() < wide.title.width() - 50.0, "the title is cut short: {:?}", narrow.title);
+        assert!(narrow.lock.right() <= narrow.column.right() + 0.5, "the padlock is inside the card: {:?} in {:?}", narrow.lock, narrow.column);
+        assert!(narrow.lock.left() >= narrow.title.right(), "and after the title: {:?} then {:?}", narrow.title, narrow.lock);
+        assert!((narrow.row - narrow.plain).abs() < 1.0);
     }
 }

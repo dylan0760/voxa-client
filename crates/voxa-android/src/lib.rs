@@ -87,22 +87,55 @@ mod weblogin;
 mod updater;
 #[path = "../../voxa-client/src/mobile.rs"]
 mod mobile;
+mod background;
 mod projection;
+mod pump;
 
 pub use launch::{link_arg, pending_link_file, Link};
 
+use std::{cell::RefCell, rc::Rc};
 use winit::platform::android::activity::AndroidApp;
+use winit::platform::android::EventLoopBuilderExtAndroid as _;
 
 #[no_mangle]
 fn android_main(android: AndroidApp) {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("voxa"));
     mobile::init(&android);
-    let options = eframe::NativeOptions {
-        android_app: Some(android),
-        wgpu_options: gpu::wgpu_options(),
-        ..Default::default()
-    };
-    if let Err(e) = eframe::run_native("Voxa", options, Box::new(|cc| Ok(Box::new(app::VoxaApp::new(cc, None))))) {
-        log::error!("Voxa stopped: {e}");
+    // Also after an error in the program: the service must not stay behind without Voxa.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(android))) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::error!("Voxa stopped: {e}"),
+        Err(_) => log::error!("Voxa stopped on an error in the program"),
     }
+    background::shutdown();
+    // Android keeps the process of a closed app for the next time it is opened, but
+    // nothing in this one can start again (winit makes one event loop per process, and
+    // Voxa holds on to the screen it was started with), so that next time must get a
+    // process of its own. Settings are saved as they change and the connection was closed
+    // on the way out: nothing is left to tidy up.
+    extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: the C library's exit without clean-up handlers; it does not return.
+    unsafe { _exit(0) }
+}
+
+/// Voxa on the event loop until it ends. The loop is Voxa's own (not `eframe::run_native`),
+/// so that `pump` can keep it working while it has no window.
+fn run(android: AndroidApp) -> Result<(), winit::error::EventLoopError> {
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().with_android_app(android).build()?;
+    let options = eframe::NativeOptions { wgpu_options: gpu::wgpu_options(), ..Default::default() };
+    let shared = pump::Shared::default();
+    let made = shared.clone();
+    let drawn = eframe::create_native(
+        "Voxa",
+        options,
+        Box::new(move |cc| {
+            let app = Rc::new(RefCell::new(app::VoxaApp::new(cc, None)));
+            let _ = made.set(app.clone());
+            Ok(Box::new(pump::Shell(app)))
+        }),
+        &event_loop,
+    );
+    event_loop.run_app(&mut pump::Pump::new(drawn, shared))
 }

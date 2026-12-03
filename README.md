@@ -26,6 +26,39 @@ server needs a newer version, Voxa tells you and opens the update window.
 
 ## Features
 
+### What's new in 1.41
+* **Android: keep Voxa running in the background.** Turn on **Options ▸ Application ▸
+  Keep Voxa running in the background** and you stay connected, and can keep talking and
+  listening, while another app is on screen or the screen is off. It is off by default.
+  * Android shows a **Voxa notification** the whole time you are connected this way. It
+    says which channel and server you are in, a tap opens Voxa, and **Disconnect**
+    leaves the server without opening it.
+  * It runs only while you are connected. It ends when you disconnect, turn the setting
+    off or swipe Voxa away from the recent apps.
+  * Nobody sees video while Voxa is off screen, so none is received or sent: your
+    camera turns off, and other people's cameras and screen shares come back when you
+    return. Sharing your own screen keeps working (that is always done from another
+    app), and with this setting your microphone keeps working while you do.
+  * It uses more battery, and if the phone loses its network Voxa disconnects, as it
+    does on screen.
+* **Padlock on the voice card:** in a channel, a small 🔒 follows **Voice Connected**.
+  Voice is always encrypted in Voxa (see [Security](#security)); point at the padlock
+  for the details.
+* **Fixed:** the **Original Voxa client source** and **Original Voxa server source**
+  links under **About** did nothing. They open in your browser now.
+* **Fixed on Android:**
+  * Swiping Voxa away from the recent apps while it shared your screen left it hanging.
+    It now closes properly, and opens again afterwards.
+  * Voxa slowly used more memory the longer it stayed open.
+  * **Options ▸ Application** showed the Windows-only tray and start-with-Windows
+    settings.
+  * The screen sharing notification is in your language, and its status bar icon is
+    Voxa's sound bars instead of a white square.
+  * Changing the phone's language while Voxa runs no longer makes Android rebuild (and
+    hang) it.
+* **Security:** updated the Noise handshake and Curve25519 crates (`snow` 0.10.3 and
+  `curve25519-dalek` 5.1.0, addressing RUSTSEC-2026-0626 and RUSTSEC-2026-0620).
+
 ### What's new in 1.40
 * **Private media** (Server 1.31+): open a one-to-one DM and choose **Private screen
   share** or **Private camera**. Only the invited person can accept and
@@ -67,7 +100,8 @@ server needs a newer version, Voxa tells you and opens the update window.
   * Server rail on the far left. Drag your saved servers to put them in any order.
   * Channel tree with avatars and speaking rings.
   * "Voice Connected" card and your user panel (mute microphone, mute speakers,
-    settings).
+    settings). In a channel the card shows a padlock (1.41.0): voice is always
+    encrypted.
   * Chat in the main area.
   * Info panel on the right.
 * **Themes:** pick one under **Options ▸ Application ▸ Themes**, where every theme is
@@ -625,8 +659,19 @@ x86_64 for Chromebooks).
 * **Pictures, uploads and your avatar** are chosen in Voxa's own file browser. The first
   time, Voxa asks for **All files access** (Android 11+) or the storage permission.
   Downloads and saved pictures go to `Download/Voxa`.
+* **In the background** (1.41.0): by default Android stops an app's microphone, and soon
+  its connection, while it is not on screen. Turn on **Options ▸ Application ▸ Keep Voxa
+  running in the background** to stay connected and keep talking and listening while
+  another app is on screen or the screen is off.
+  * While you are connected, Android shows a Voxa notification with the channel and
+    server; tap it to open Voxa, or tap **Disconnect** on it.
+  * Video waits while Voxa is off screen: your camera turns off, and cameras and
+    screen shares of others are not received until you are back.
+  * It ends when you disconnect or swipe Voxa away from the recent apps, and it uses
+    more battery. Some phones also have their own battery saver that closes apps: if
+    Voxa still stops, allow it to run in the background in Android's battery settings.
 * **Permissions:** the microphone when Voxa starts, the camera when you first turn it on,
-  and notifications on Android 13+.
+  and notifications on Android 13+ (the background notification needs them to show).
 * **voxa:// links** from web pages open Voxa.
 * **Updates:** Voxa finds new versions like on Windows (**About ▸ Check for updates**).
   **Download and install** fetches the newest APK from GitHub, checks it against GitHub's
@@ -636,10 +681,10 @@ x86_64 for Chromebooks).
   download in the browser; from 1.32.0 it works in the app.)
 * **Screen sharing** (1.40+): Android asks you to approve a MediaProjection capture
   on each share. You can stop from Voxa or Android's sharing controls. Screen
-  capture on Android is picture-only.
-* **Not on phones:** global hotkeys, the
-  tray and starting with Windows. Android may stop the microphone while Voxa is in the
-  background, so keep it open while you talk.
+  capture on Android is picture-only. To keep talking while you show another app, turn
+  on **Keep Voxa running in the background** (without it Android stops the microphone
+  as soon as Voxa leaves the screen).
+* **Not on phones:** global hotkeys, the tray and starting with Windows.
 * **Your data** (identity, settings, direct messages) is in Voxa's private app storage,
   which other apps can't read. Android backups are turned off for Voxa so your identity
   key never leaves the phone that way.
@@ -657,7 +702,13 @@ Lossless channels need about 0.8–1.5 Mbit/s per listener, sent by the server.
   * The second connection (files, screen share, images) must reach the same server.
 * **Voice:** every packet is encrypted and authenticated with ChaCha20-Poly1305, under a
   fresh random 256-bit key per connection that comes over the encrypted connection,
-  with replay protection. This is always on, whatever a channel's setting says.
+  with replay protection. This is always on, whatever a channel's setting says; the
+  padlock beside **Voice Connected** (1.41.0) is there for that reason, and is never
+  absent while you are in a channel. The encryption is between you and the server,
+  which relays the voice to the others in the channel.
+* **Android background service** (1.41.0): other apps cannot start or reach it, Android
+  never restarts it by itself, and its notification's buttons can only open Voxa or
+  disconnect it.
 * **Video and screen sharing** go over the second (Noise-encrypted) connection, so they
   are encrypted too. The server relays them to the people in your channel only.
 * **Calls** started from a chat use a private channel with a random 20-character

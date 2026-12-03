@@ -287,6 +287,19 @@ impl Media {
             self.requested = None;
         }
     }
+    /// Voxa left the screen (Android): the camera only works for the app on screen, so
+    /// what uses it ends. A private screen share goes on - it is watched from another app.
+    #[cfg(target_os = "android")]
+    pub fn left_screen(&mut self, conn: &Connection) {
+        if let Some((peer, id)) = self.outgoing.as_ref().filter(|s| matches!(s.feed, Feed::Camera(_))).map(|s| (s.peer, s.id)) {
+            self.stop(conn, peer, id);
+        }
+        // A video message still being recorded; a finished one waits to be sent.
+        if self.recording.as_ref().is_some_and(|r| !r.done) {
+            self.recording = None;
+            self.preview = None;
+        }
+    }
     pub fn tick(&mut self, conn: &Connection, ctx: &Context) {
         if let Some(s) = &self.outgoing {
             let failed = s.worker.as_ref().and_then(|w| w.frames.lock().error.clone());

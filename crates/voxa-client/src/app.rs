@@ -970,6 +970,9 @@ pub struct VoxaApp {
     /// Android: long press as right-click, the clipboard and the text editing bar.
     #[cfg(target_os = "android")]
     pub touch: crate::mobile::Touch,
+    /// Android: Voxa is not on screen (another app is, or the screen is off). Nobody sees
+    /// video then, so none is received or sent.
+    pub background: bool,
     /// The right panel shows the People list instead of the info.
     pub people_view: bool,
     pub people_search: String,
@@ -1077,6 +1080,7 @@ impl VoxaApp {
             mobile_swiped: false,
             #[cfg(target_os = "android")]
             touch: Default::default(),
+            background: false,
             people_view: false,
             people_search: String::new(),
             tray: None,
@@ -2120,6 +2124,7 @@ impl VoxaApp {
     pub fn sync_stage(&mut self) {
         let auto = self.settings.auto_watch_streams;
         let player_on = self.player.video.is_some() && !self.player.full;
+        let background = self.background;
         let Some(s) = &mut self.sess else { return };
         if !s.welcomed {
             return;
@@ -2147,7 +2152,10 @@ impl VoxaApp {
         if items.len() < 2 {
             s.stage.side_by_side = false;
         }
-        let want: HashSet<ClientId> = if s.stage.side_by_side {
+        // Not on screen (Android): nobody is looking, so no screen share is received.
+        let want: HashSet<ClientId> = if background {
+            HashSet::new()
+        } else if s.stage.side_by_side {
             streams.iter().copied().filter(|id| *id != me).collect()
         } else {
             match s.stage.selected {
@@ -2346,7 +2354,8 @@ impl VoxaApp {
                 }
             }
             BulkS2C::CameraFrame { from, frame } => {
-                if s.cameras.contains_key(&from) && s.clients.get(&from).is_some_and(|c| c.channel == s.my_channel()) {
+                // Not put together while nobody sees them (Android, not on screen).
+                if !self.background && s.cameras.contains_key(&from) && s.clients.get(&from).is_some_and(|c| c.channel == s.my_channel()) {
                     s.camera_viewer.push(from, frame);
                 }
             }
@@ -3406,11 +3415,88 @@ impl VoxaApp {
     }
 }
 
-impl eframe::App for VoxaApp {
-    /// Runs before every frame and also while the window is hidden in the tray, so
-    /// network events, pokes and tray clicks are handled without a visible window.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.limit_frame_rate();
+/// Android: Voxa while it is not on screen (the service that keeps it alive is in
+/// `crate::background`, and `crate::pump` runs `background_tick`).
+#[cfg(target_os = "android")]
+impl VoxaApp {
+    /// Voxa left the screen (another app is shown, or the screen is off), or is back on it.
+    pub fn set_background(&mut self, background: bool) {
+        if self.background == background {
+            return;
+        }
+        self.background = background;
+        if let Some(s) = &mut self.sess {
+            if background {
+                // Android gives the camera only to the app on screen.
+                if s.camera.take().is_some() {
+                    s.conn.send(C2S::StopCamera);
+                    s.camera_viewer.clear(s.me);
+                    s.log(EventKind::Info, t!("Your camera was turned off"));
+                }
+                s.direct.left_screen(&s.conn);
+            } else {
+                // The others' cameras start from a full picture: what came in meanwhile
+                // was not put together.
+                let ch = s.my_channel();
+                let cameras: Vec<ClientId> =
+                    s.cameras.keys().copied().filter(|id| *id != s.me && s.clients.get(id).is_some_and(|c| c.channel == ch)).collect();
+                for id in cameras {
+                    s.camera_viewer.clear(id);
+                    let _ = s.conn.bulk_ctl.send(BulkC2S::RequestCameraKeyframe(id));
+                }
+                s.camera_asked.clear();
+            }
+        }
+        // Screen shares stop coming in at once, and come back with Voxa.
+        self.sync_stage();
+    }
+
+    /// There is something to keep going while Voxa is not on screen: a connection its
+    /// owner wants kept (Options ▸ Application), or a screen share - that one is always
+    /// made from another app.
+    pub fn works_in_background(&self) -> bool {
+        self.sess.as_ref().is_some_and(|s| self.settings.run_in_background || s.streamer.is_some() || s.direct.capturing())
+    }
+
+    /// One round of `tick` while Voxa has no window, and so no frames.
+    pub fn background_tick(&mut self) {
+        let ctx = self.ctx.clone();
+        let mut input = egui::RawInput { focused: false, ..Default::default() };
+        input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { focused: Some(false), occluded: Some(true), ..Default::default() });
+        // What the round asks of the window (there is none) is dropped.
+        let _ = ctx.run_logic(&input, |ctx| self.tick(ctx));
+    }
+
+    /// The service and its notification follow the connection, and the notification's
+    /// Disconnect button is obeyed.
+    fn sync_background_service(&mut self) {
+        if crate::background::take_disconnect() {
+            self.disconnect("Leaving");
+        }
+        let notice = self.sess.as_ref().filter(|s| s.welcomed && self.settings.run_in_background).map(|s| {
+            // Names are the server's: one line of sensible length each.
+            let name = |text: &str| -> String { text.chars().filter(|c| !c.is_control()).take(80).collect() };
+            let server = name(s.server.as_ref().map(|i| i.name.as_str()).unwrap_or_default());
+            match s.channels.get(&s.my_channel()) {
+                Some(c) if s.my_channel() != NO_CHANNEL => crate::background::Notice {
+                    title: crate::i18n::system_text("📶 Voice Connected"),
+                    text: format!("{} / {server}", name(&c.name)),
+                },
+                _ => crate::background::Notice {
+                    title: crate::i18n::system_text("🌐 Connected"),
+                    text: crate::i18n::system_text("Not in a channel / {srv}").replace("{srv}", &server),
+                },
+            }
+        });
+        crate::background::sync(notice, !self.background);
+    }
+}
+
+impl VoxaApp {
+    /// What Voxa does whether it is seen or not: network events, pokes, tray clicks and
+    /// transfers. Runs before every frame, while the window is hidden in the tray, and on
+    /// Android while Voxa is in the background.
+    pub fn tick(&mut self, ctx: &egui::Context) {
         self.process_events();
         if let Some(s) = self.sess.as_mut().filter(|s| s.welcomed && s.supports("1.31.0")) {
             s.direct.tick(&s.conn, ctx);
@@ -3476,6 +3562,17 @@ impl eframe::App for VoxaApp {
             }
             _ => {}
         }
+        #[cfg(target_os = "android")]
+        self.sync_background_service();
+    }
+}
+
+impl eframe::App for VoxaApp {
+    /// Runs before every frame and also while the window is hidden in the tray, so
+    /// network events, pokes and tray clicks are handled without a visible window.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.limit_frame_rate();
+        self.tick(ctx);
     }
 
     #[cfg(target_os = "android")]
