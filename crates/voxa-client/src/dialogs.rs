@@ -49,6 +49,7 @@ pub enum Open {
     ForgetClient(String, String),
     /// Your account on this server (sign in, MFA, recovery).
     Account,
+    Invitations,
     /// An administrator resets someone's account password (uid, nickname).
     ResetAccount(String, String),
     /// Preview the server as other server groups.
@@ -316,6 +317,7 @@ pub struct Dialogs {
     pub web_login: Option<(crate::weblogin::WebLogin, usize)>,
     /// Who wrote while you were offline (shown once after connecting).
     pub offline: Option<Vec<OfflineSender>>,
+    pub invitations: bool,
     pub avatar: Option<crate::avatar_editor::AvatarDlg>,
     pub error: Option<String>,
 }
@@ -334,6 +336,9 @@ impl Dialogs {
         }
         close!(error, link_prompt, web_login, fingerprint, delete_msg, forget, reset_account, account_reset, view_as, clear_chat, channel_password, away, talk_request, nickname, description);
         close!(ban_client, kick, poke, privkey_use, privkey_create, delete_channel, clone_channel, client_perms, avatar, share, offline, files, account);
+        if std::mem::take(&mut self.invitations) {
+            return true;
+        }
         if self.transfers || self.conn_info || self.about || self.update {
             (self.transfers, self.conn_info, self.about, self.update) = (false, false, false, false);
             return true;
@@ -349,6 +354,7 @@ impl Dialogs {
         }
         open!(error, link_prompt, web_login, fingerprint, delete_msg, forget, reset_account, account_reset, view_as, clear_chat, channel_password, away, talk_request, nickname, description)
             || open!(ban_client, kick, poke, privkey_use, privkey_create, delete_channel, clone_channel, client_perms, avatar, share, offline, files, account)
+            || self.invitations
             || self.transfers
             || self.conn_info
             || self.about
@@ -358,6 +364,9 @@ impl Dialogs {
 
     pub fn close_session_dialogs(&mut self) {
         self.delete_msg = None;
+        self.offline = None;
+        self.invitations = false;
+        self.pokes.clear();
         self.account = None;
         self.forget = None;
         self.reset_account = None;
@@ -534,6 +543,7 @@ impl Dialogs {
             Open::ResetAccount(uid, name) => self.reset_account = Some((uid, name, false)),
             Open::ViewAs => self.view_as = Some(s.view_as.clone().unwrap_or_else(|| vec![GUEST_GROUP])),
             Open::Account => self.account = Some(Default::default()),
+            Open::Invitations => self.invitations = true,
             Open::ClientPerms(id) => {
                 if let Some(c) = s.clients.get(&id) {
                     s.conn.send(C2S::GetClientPerms(c.uid.clone()));
@@ -711,6 +721,12 @@ pub fn draw_all(app: &mut VoxaApp, ctx: &egui::Context) {
     share_dialog(app, ctx);
     small_dialogs(app, ctx);
     chat_dialogs(app, ctx);
+    // Login, a channel password and messages received while offline take precedence.
+    if app.dlg.invitations && app.dlg.account.is_none() && app.dlg.channel_password.is_none()
+        && app.dlg.offline.is_none() && app.dlg.error.is_none() && app.whats_new.is_none()
+    {
+        crate::calendar::invitations_window(app, ctx);
+    }
 }
 
 // ---------------------------------------------------------------- connect & bookmarks
@@ -3178,6 +3194,9 @@ fn small_dialogs(app: &mut VoxaApp, ctx: &egui::Context) {
             ui.label(tf!("New fingerprint:   {got}"; got = got));
             ui.horizontal(|ui| {
                 if ui.button(t!("Trust new identity and connect")).clicked() {
+                    // A different server at the same address must not get the old device tokens.
+                    let prefix = format!("{}|", req.address);
+                    app.settings.account_tokens.retain(|key, _| !key.starts_with(&prefix));
                     app.settings.known_servers.insert(req.address.clone(), got.clone());
                     app.settings.save();
                     app.actions.push(Action::Connect(req.clone()));

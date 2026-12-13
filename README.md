@@ -26,6 +26,19 @@ server needs a newer version, Voxa tells you and opens the update window.
 
 ## Features
 
+### What's new in 1.42
+* **[Event invitations](#event-invitations):** pick people when arranging a channel
+  or server event, including people who are offline. They'll get a pop-up message in
+  Voxa when they come online. Open the event to reply.
+* **Safer sign-in:** Voxa Server 1.32 keeps an active connection when someone else
+  presents the same identity. On an **Optional** server, registering is still your
+  choice. Once you register, a device you haven't remembered must sign in first.
+* **Security update:** upgraded `serde_json` to 1.0.157 to address RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
+Install **Voxa Server 1.32.0 or newer** for invitations and server-side sign-in
+protection. Update your apps before updating a server that requires the latest client.
+
 ### What's new in 1.41
 * **Android: keep Voxa running in the background.** Turn on **Options ▸ Application ▸
   Keep Voxa running in the background** and you stay connected, and can keep talking and
@@ -433,6 +446,27 @@ Click your name at the bottom left to set your status. Voxa remembers it for nex
   sees it, normal members answer, and Server Admins arrange events. Give *Create and edit
   calendar events* to a server group to let its members arrange game nights.
 
+### Event invitations
+On Windows and Android (Voxa 1.42+, Server 1.32+), open **Calendar** or **Server
+calendar**:
+
+1. Choose **New event** or edit an event, then select **Invite people**. Search by
+   name, tick up to 32 people from the server's online and offline lists, and choose
+   **Done**. Invitations go out only when you choose **Save & invite**.
+2. To invite more people later, open the saved event and choose **Invite people →
+   Send**. You need permission to see and organise events there and to send private
+   messages. Voxa reports how many invitations were sent or skipped. A DM block in
+   either direction also blocks invitations.
+3. **Event invitations** pops up immediately for someone online, or after they next
+   connect and sign in. **Open event** shows the current details and the usual
+   **Going / Maybe / Can't** choices. A channel event may ask you to **Join** first.
+   Normal channel passwords, permissions and attendance limits still apply.
+
+**Close** leaves invitations for later, under the server menu → **Event invitations**.
+**Dismiss** clears one without responding. Opening an invitation doesn't reserve a
+place. The server keeps pending invitations encrypted for up to 30 days, and skips
+cancelled or finished events. The web admin page shows a notice; use the app to reply.
+
 ### Screen sharing
 * **What you can share:** a whole screen or a single application, up to **60 fps**.
   Streams are relayed through the server, never peer-to-peer.
@@ -546,21 +580,29 @@ top of it, so a copied identity key alone is no longer enough there.
   server mean nothing on another.
 * **The server decides** (**Edit Virtual Server → Accounts & security**):
   * **Off:** as before, the identity key alone.
-  * **Optional:** anyone may make an account to protect their identity.
+  * **Optional:** anyone may join without creating an account. If you've chosen to
+    create one, Voxa asks for your username, password and any MFA code on a new device.
   * **Required for staff:** everyone whose groups give more than the default server
     group (moderators, admins…) must sign in.
   * **Required for everyone.**
   * **Staff must also use an authenticator app (MFA).**
-  * Until someone signs in, they only get **Guest** permissions (and see what Guests
-    see). The server refuses a setting that would lock out the admin making it, so make
-    your own account (and add MFA) first.
+  * When registration is required, newcomers get **Guest** permissions until they
+    complete setup. The server refuses a setting that would lock out the admin
+    making it, so make your own account (and add MFA) first.
+* **Already connected?** Server 1.32 allows one app connection and one web admin
+  connection per identity. A second app or second web session is refused. To switch
+  devices, disconnect the first one. A failed or cancelled login can't kick you off.
+* With accounts enabled, an existing account signs in **before joining** on Server
+  1.32. Waiting for a password doesn't put you online or collect your messages.
+  The prompt expires after five minutes. Cancel it to end just that attempt.
 * **🔐 Account & Security…** is in the server menu and in your own menu at the bottom
   left. When the server asks you to sign in, the page opens by itself as you connect.
   * **Make an account:** a username (3–32 letters, digits, `.`, `-`, `_`), a password of
     at least 10 characters.
   * **Remember this device:** it signs in by itself for 30 days (the token is encrypted
     like your identities), signing in before Voxa asks the server for anything else.
-    Changing or resetting your password, or turning MFA on, signs remembered devices out.
+    An expired token brings back the sign-in form. Changing or resetting your password,
+    or turning MFA on, invalidates remembered sign-ins.
   * **Authenticator app (MFA):** scan the QR code with Microsoft or Google
     Authenticator, Aegis, 2FAS, or Yubico Authenticator with a YubiKey, then type the
     6-digit code. You get **10 recovery codes**, shown once. Each works once, instead of

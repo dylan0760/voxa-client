@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::i18n::{t, tf};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -349,6 +349,8 @@ pub struct Session {
     pub server_calendar_open: bool,
     pub server_calendar_asked: bool,
     pub server_cal_ui: crate::calendar::CalendarUi,
+    pub invitations: Vec<EventInvitation>,
+    pub invitation_status: Option<(String, Instant)>,
     /// Events I was already reminded of (calendar, event: each calendar counts its own).
     pub reminded: HashSet<(ChannelId, EventId)>,
     pub welcomed: bool,
@@ -381,6 +383,8 @@ pub struct Session {
     /// remembered sign-in was tried / the account page was shown by itself.
     pub account_policy: Option<AccountPolicy>,
     pub account: Option<AccountState>,
+    /// Server name while the connection is waiting for account verification, before Welcome.
+    pub signing_in: Option<String>,
     pub account_resumed: bool,
     pub account_prompted: bool,
     /// Adding an authenticator app: (secret, otpauth link); recovery codes to show once.
@@ -892,6 +896,10 @@ impl Session {
             watched.push(ch);
         } else {
             self.calendar_open = false;
+            self.calendar_asked = None;
+            if ch != NO_CHANNEL {
+                self.calendars.remove(&ch);
+            }
         }
         if self.sees_server_calendar() {
             if !self.server_calendar_asked {
@@ -901,6 +909,8 @@ impl Session {
             watched.push(SERVER_CALENDAR);
         } else {
             self.server_calendar_open = false;
+            self.server_calendar_asked = false;
+            self.calendars.remove(&SERVER_CALENDAR);
         }
         let now = now_unix();
         let mut out = Vec::new();
@@ -937,7 +947,6 @@ pub const AUTO_AWAY: &str = "Away (idle)";
 pub struct VoxaApp {
     pub rt: tokio::runtime::Runtime,
     pub settings: Settings,
-    pub events_tx: Sender<NetEvent>,
     pub events_rx: Receiver<NetEvent>,
     pub sess: Option<Session>,
     pub dlg: Dialogs,
@@ -1048,7 +1057,6 @@ impl VoxaApp {
                 ctx.request_repaint();
             });
         }
-        let (tx, rx) = std::sync::mpsc::channel();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
         let voice_shared = VoiceShared::new(settings.audio.clone());
         *voice_shared.ctx.lock() = Some(cc.egui_ctx.clone());
@@ -1057,8 +1065,7 @@ impl VoxaApp {
         let mut app = VoxaApp {
             rt,
             settings,
-            events_tx: tx,
-            events_rx: rx,
+            events_rx: std::sync::mpsc::channel().1,
             sess: None,
             dlg: Dialogs::default(),
             voice_shared,
@@ -2013,10 +2020,14 @@ impl VoxaApp {
             default_channel_password: Some(req.channel_password.clone()).filter(|s| !s.is_empty()),
         };
         let pinned = self.settings.known_servers.get(&req.address).cloned();
+        // A late disconnect, account reply or invitation belongs to that connection
+        // only, even if the next connection is to the same server.
+        let (events, rx) = std::sync::mpsc::channel();
+        self.events_rx = rx;
         let conn = net::connect(
             self.rt.handle(),
             net::ConnectParams { address: req.address.clone(), identity, pinned, hello },
-            self.events_tx.clone(),
+            events,
             self.ctx.clone(),
         );
         self.settings.add_recent(&req.address);
@@ -2047,6 +2058,8 @@ impl VoxaApp {
             server_calendar_open: false,
             server_calendar_asked: false,
             server_cal_ui: Default::default(),
+            invitations: Vec::new(),
+            invitation_status: None,
             calendars: HashMap::new(),
             calendar_asked: None,
             cal_ui: Default::default(),
@@ -2071,6 +2084,7 @@ impl VoxaApp {
             server_options: None,
             account_policy: None,
             account: None,
+            signing_in: None,
             account_resumed: false,
             account_prompted: false,
             mfa_setup: None,
@@ -2106,6 +2120,7 @@ impl VoxaApp {
     }
 
     pub fn disconnect(&mut self, msg: &str) {
+        self.events_rx = std::sync::mpsc::channel().1;
         self.player.close();
         self.voice_shared.streams.lock().clear();
         if let Some(s) = self.sess.take() {
@@ -2302,12 +2317,13 @@ impl VoxaApp {
                     self.textures.clear();
                     self.dlg.close_session_dialogs();
                     self.offline_log = ChatLog::default();
-                    let text = if was_welcomed { tf!("Disconnected: {reason}"; reason = reason) } else { tf!("Failed to connect: {reason}"; reason = reason) };
+                    let detail = crate::i18n::server_text(&reason);
+                    let text = if was_welcomed { tf!("Disconnected: {reason}"; reason = detail) } else { tf!("Failed to connect: {reason}"; reason = detail) };
                     // The startup connection: the network or the server may not be up yet
                     // (right after signing in to Windows). Retried quietly, unless the server
                     // turned us away for a reason that waiting won't fix.
                     let lower = reason.to_lowercase();
-                    let lasting = reason.starts_with(voxa_proto::UPDATE_REQUIRED) || ["banned", "password", "identity", "fingerprint"].iter().any(|w| lower.contains(w));
+                    let lasting = reason.starts_with(voxa_proto::UPDATE_REQUIRED) || ["banned", "password", "identity", "fingerprint", "sign-in"].iter().any(|w| lower.contains(w));
                     if let Some(sc) = self.startup_connect.as_mut().filter(|sc| !was_welcomed && !lasting && sc.attempts < STARTUP_TRIES) {
                         sc.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
                         let msg = tf!("Could not reach the server ({reason}). Trying again in 10 seconds ({}/{STARTUP_TRIES})...", sc.attempts; reason = reason, STARTUP_TRIES = STARTUP_TRIES);
@@ -2521,7 +2537,28 @@ impl VoxaApp {
         let shared = self.voice_shared.clone();
         let Some(s) = &mut self.sess else { return };
         match m {
+            S2C::SignInRequired { uid, server } => {
+                if s.signing_in.is_some() || s.welcomed {
+                    return;
+                }
+                self.startup_connect = None;
+                s.my_uid = uid;
+                s.signing_in = Some(server);
+                s.account = Some(AccountState::default());
+                s.account_resumed = true;
+                let key = account_key(&s.req.address, &s.my_uid);
+                if let Some(token) = self.settings.account_tokens.get(&key).map(|t| crate::protect::open(t)).filter(|t| !t.is_empty()) {
+                    s.conn.send(C2S::ResumeAccount(token));
+                } else {
+                    self.dlg.account = Some(Default::default());
+                    self.want_show = true;
+                }
+            }
             S2C::Welcome { your_id, your_uid, server, channels, clients, groups, voice, bulk_token: _ } => {
+                if s.signing_in.take().is_some() {
+                    self.dlg.account = None;
+                    s.account = None;
+                }
                 s.welcomed = true;
                 s.me = your_id;
                 s.my_uid = your_uid;
@@ -2549,7 +2586,7 @@ impl VoxaApp {
                     s.activity.configure(&self.settings, &s.conn);
                 }
                 // A remembered device signs in before anything else is asked for.
-                if accounts {
+                if accounts && !s.account_resumed && !s.supports("1.32.0") {
                     if let Some(t) = self.settings.account_tokens.get(&account_key(&s.req.address, &s.my_uid)) {
                         s.account_resumed = true;
                         s.conn.send(C2S::ResumeAccount(crate::protect::open(t)));
@@ -2593,41 +2630,56 @@ impl VoxaApp {
                 if e.contains("sign-in has expired") {
                     self.settings.account_tokens.remove(&account_key(&s.req.address, &s.my_uid));
                     self.settings.save();
-                    if self.dlg.account.is_none() && s.account_limited() {
+                    if self.dlg.account.is_none() && (s.account_limited() || s.account.as_ref().is_some_and(|a| a.username.is_some())) {
                         self.dlg.account = Some(Default::default());
                     }
                 }
                 let e = crate::i18n::server_text(&e);
+                if s.signing_in.is_some() {
+                    self.dlg.account.get_or_insert_with(Default::default).error = Some(e);
+                    self.want_show = true;
+                    return;
+                }
                 s.log(EventKind::Error, e.clone());
                 self.dlg.error = Some(e);
+            }
+            S2C::Notice(n) if s.signing_in.is_some() => {
+                self.dlg.account.get_or_insert_with(Default::default).notice = Some(crate::i18n::server_text(&n));
             }
             S2C::Notice(n) => s.log(EventKind::Info, crate::i18n::server_text(&n)),
             S2C::AccountPolicy(p) => s.account_policy = Some(p),
             S2C::AccountState(a) => {
                 let key = account_key(&s.req.address, &s.my_uid);
+                if !a.signed_in && s.account.as_ref().is_some_and(|prev| prev.signed_in) {
+                    s.account_prompted = false;
+                    s.recovery_codes = None;
+                    s.mfa_setup = None;
+                    if self.settings.account_tokens.remove(&key).is_some() {
+                        self.settings.save();
+                    }
+                }
                 // Turning MFA on signs remembered devices out (they must sign in with it).
                 if a.mfa && s.account.as_ref().is_some_and(|o| !o.mfa) && self.settings.account_tokens.remove(&key).is_some() {
                     self.settings.save();
                 }
-                // A remembered device signs in by itself (once per connection).
-                if !a.signed_in && a.username.is_some() && !s.account_resumed {
+                // Older servers send the account state only after Welcome.
+                if !a.signed_in && a.username.is_some() && !s.account_resumed && !s.supports("1.32.0") {
                     s.account_resumed = true;
                     if let Some(t) = self.settings.account_tokens.get(&key) {
                         s.conn.send(C2S::ResumeAccount(crate::protect::open(t)));
                     }
                 }
-                // Limited until signing in: the account page opens by itself, once.
-                if a.limited && !s.account_prompted && (a.username.is_none() || s.account_resumed && !self.settings.account_tokens.contains_key(&key)) {
+                let optional = s.account_policy.is_some_and(|p| p.mode == AccountMode::Optional);
+                let resuming = s.account_resumed && self.settings.account_tokens.contains_key(&key);
+                if !s.account_prompted && !a.signed_in && (a.limited || (optional && a.username.is_some())) && (a.username.is_none() || !resuming) {
                     s.account_prompted = true;
                     self.dlg.account = Some(Default::default());
                 }
-                if a.signed_in {
-                    s.account_prompted = true;
-                }
-                // Signed in with an administrator's temporary password: choose a new one.
-                if a.signed_in && a.must_change && self.dlg.account.is_none() {
+                // A temporary password or required MFA enrolment still needs the account page.
+                if a.signed_in && (a.must_change || (a.limited && !s.account_prompted)) && self.dlg.account.is_none() {
                     self.dlg.account = Some(Default::default());
                 }
+                s.account_prompted |= a.signed_in;
                 s.account = Some(a);
             }
             S2C::AccountToken(t) => {
@@ -2716,6 +2768,7 @@ impl VoxaApp {
                 for id in hidden {
                     s.channels.remove(&id);
                     s.channel_logs.remove(&id);
+                    s.calendars.remove(&id);
                     if s.selected == Selection::Channel(id) {
                         s.selected = Selection::Server;
                     }
@@ -2740,6 +2793,7 @@ impl VoxaApp {
                 s.channels.insert(c.id, c);
             }
             S2C::ChannelDeleted(id) => {
+                s.calendars.remove(&id);
                 if let Some(c) = s.channels.remove(&id) {
                     s.log(EventKind::Info, tf!("Channel \"{}\" was deleted", c.name));
                 }
@@ -2794,6 +2848,15 @@ impl VoxaApp {
                     c.channel = channel;
                 }
                 if id == s.me {
+                    // Event and calendar IDs are local to a channel. Never carry
+                    // an open editor or an invitation list into a different one.
+                    if channel != my_channel {
+                        s.cal_ui = Default::default();
+                        s.calendar_asked = None;
+                        if my_channel != NO_CHANNEL {
+                            s.calendars.remove(&my_channel);
+                        }
+                    }
                     match by {
                         Some(by) => s.log(EventKind::Warn, tf!("You were moved to \"{cname}\" by {by}"; cname = cname, by = by)),
                         None if channel == NO_CHANNEL => s.log(EventKind::Info, t!("You left the channel (still on the server)").to_string()),
@@ -2919,6 +2982,27 @@ impl VoxaApp {
             }
             S2C::People(people) => {
                 s.people = people;
+            }
+            S2C::EventInvitations(mut list) => {
+                list.truncate(MAX_EVENT_INBOX);
+                list.retain(|i| !s.blocks.contains(&i.from_uid) && i.from_uid != s.my_uid);
+                let new = list.iter().any(|i| !s.invitations.contains(i));
+                s.invitations = list;
+                if s.invitations.is_empty() {
+                    self.dlg.invitations = false;
+                } else if new {
+                    self.dlg.invitations = true;
+                    if self.settings.presence != Presence::Busy {
+                        shared.play_tones(MESSAGE_TONES);
+                        self.want_show = true;
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                    }
+                }
+            }
+            S2C::EventInvitesSent { sent, skipped } => {
+                let text = tf!("Invitations sent: {} · skipped: {}", sent, skipped);
+                s.log(if skipped == 0 { EventKind::Good } else { EventKind::Warn }, text.clone());
+                s.invitation_status = Some((text, Instant::now()));
             }
             S2C::OfflineMessages(msgs) => {
                 let n = msgs.len();

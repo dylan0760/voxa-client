@@ -16,6 +16,10 @@ use voxa_proto::*;
 
 use crate::app::Session;
 use crate::ui::{accent, theme, GREEN, YELLOW};
+#[path = "calendar/invitations.rs"]
+mod invitations;
+pub use invitations::invitations_window;
+use invitations::InvitePicker;
 
 #[derive(Clone, Debug, Default)]
 pub struct CalendarData {
@@ -36,6 +40,7 @@ pub struct CalendarUi {
     /// The event whose details are open.
     pub open_event: Option<EventId>,
     pub form: Option<EventForm>,
+    pub picker: Option<InvitePicker>,
     /// Naming a new calendar / renaming one.
     pub new_calendar: Option<String>,
     pub rename: Option<String>,
@@ -58,12 +63,16 @@ pub struct EventForm {
     pub max_people: u32,
     /// The server calendar: the channel to meet in.
     pub meet: Option<ChannelId>,
+    pub invitees: Vec<String>,
     pub error: Option<String>,
 }
 
 impl EventForm {
     fn new(calendar: CalendarId, date: NaiveDate) -> EventForm {
-        EventForm { id: 0, calendar, title: String::new(), description: String::new(), date, hour: 20, minute: 0, duration_min: 120, limit: false, max_people: 8, meet: None, error: None }
+        EventForm {
+            id: 0, calendar, title: String::new(), description: String::new(), date, hour: 20, minute: 0,
+            duration_min: 120, limit: false, max_people: 8, meet: None, invitees: Vec::new(), error: None,
+        }
     }
 
     fn from_event(e: &CalendarEvent, meet: Option<ChannelId>) -> EventForm {
@@ -80,6 +89,7 @@ impl EventForm {
             limit: e.max_people.is_some(),
             max_people: e.max_people.unwrap_or(8),
             meet,
+            invitees: Vec::new(),
             error: None,
         }
     }
@@ -129,6 +139,7 @@ pub fn view(s: &mut Session, ui: &mut Ui, ch: ChannelId) {
     let can_rsvp = perms & perm::CALENDAR_RSVP != 0;
     let can_events = perms & perm::CALENDAR_EVENTS != 0;
     let can_manage = perms & perm::CALENDAR_MANAGE != 0;
+    let can_invite = can_events && s.supports("1.32.0") && !s.account_limited() && s.my_server_perms() & perm::PRIVATE_MESSAGE != 0;
     let Some(data) = s.calendars.get(&ch).cloned() else {
         ui.centered_and_justified(|ui| {
             ui.spinner();
@@ -138,7 +149,14 @@ pub fn view(s: &mut Session, ui: &mut Ui, ch: ChannelId) {
     let my_uid = s.my_uid.clone();
     // Channels to meet in (the server calendar), in the order of the channel list.
     let places: Vec<(ChannelId, String)> = if server { s.channel_choices() } else { Vec::new() };
+    let status = s.invitation_status.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 8).map(|(msg, _)| msg.as_str());
     let ui_state = if server { &mut s.server_cal_ui } else { &mut s.cal_ui };
+    if !can_invite {
+        ui_state.picker = None;
+        if let Some(f) = &mut ui_state.form {
+            f.invitees.clear();
+        }
+    }
     // The calendars: a channel without any shows one called General (made with the first event).
     let calendars: Vec<CalendarInfo> = if data.calendars.is_empty() { vec![CalendarInfo { id: 0, name: "General".into() }] } else { data.calendars.clone() };
     if !calendars.iter().any(|c| c.id == ui_state.sel) {
@@ -149,6 +167,9 @@ pub fn view(s: &mut Session, ui: &mut Ui, ch: ChannelId) {
 
     Frame::new().fill(t.inner(t.main)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        if let Some(text) = status {
+            ui.label(RichText::new(text).strong());
+        }
         // Calendar tabs.
         ui.horizontal_wrapped(|ui| {
             for c in &calendars {
@@ -257,17 +278,19 @@ pub fn view(s: &mut Session, ui: &mut Ui, ch: ChannelId) {
 
     // The event that is open, and the form.
     let ctx = ui.ctx().clone();
-    if let Some(id) = ui_state.open_event {
+    if ui_state.picker.is_some() {
+        invitations::pick(s, &ctx, ch);
+        return;
+    } else if ui_state.form.is_some() {
+        form_window(&ctx, ui_state, &calendars, ch, &places, can_invite, &mut send);
+    } else if let Some(id) = ui_state.open_event {
         match data.events.iter().find(|e| e.id == id) {
             Some(e) => {
                 let meet = data.meet.get(&e.id).and_then(|m| places.iter().find(|(id, _)| id == m)).cloned();
-                event_window(&ctx, e, ui_state, &my_uid, (can_rsvp, can_events), ch, meet, &mut send)
+                event_window(&ctx, e, ui_state, &my_uid, (can_rsvp, can_events, can_invite), ch, meet, status, &mut send)
             }
             None => ui_state.open_event = None,
         }
-    }
-    if ui_state.form.is_some() {
-        form_window(&ctx, ui_state, &calendars, ch, &places, &mut send);
     }
     for m in send {
         s.conn.send(m);
@@ -281,7 +304,7 @@ fn my_answer(e: &CalendarEvent, uid: &str) -> Option<RsvpAnswer> {
 fn upcoming(ui: &mut Ui, events: &[&CalendarEvent], st: &mut CalendarUi, uid: &str, meet: &std::collections::HashMap<EventId, ChannelId>, places: &[(ChannelId, String)]) {
     let t = theme();
     let now = now();
-    let list: Vec<&&CalendarEvent> = events.iter().filter(|e| e.start + e.duration_min as u64 * 60 >= now).collect();
+    let list: Vec<&&CalendarEvent> = events.iter().filter(|e| e.ends_at() > now).collect();
     if list.is_empty() {
         ui.label(RichText::new(t!("Nothing arranged yet.")).color(t.dim));
         return;
@@ -392,11 +415,14 @@ fn month_grid(ui: &mut Ui, events: &[&CalendarEvent], st: &mut CalendarUi, can_e
 }
 
 #[allow(clippy::too_many_arguments)]
-fn event_window(ctx: &egui::Context, e: &CalendarEvent, st: &mut CalendarUi, uid: &str, (can_rsvp, can_events): (bool, bool), ch: ChannelId, meet: Option<(ChannelId, String)>, send: &mut Vec<C2S>) {
+fn event_window(
+    ctx: &egui::Context, e: &CalendarEvent, st: &mut CalendarUi, uid: &str, (can_rsvp, can_events, can_invite): (bool, bool, bool),
+    ch: ChannelId, meet: Option<(ChannelId, String)>, status: Option<&str>, send: &mut Vec<C2S>,
+) {
     use crate::updater::ShowFill;
     let t = theme();
     let mut open = true;
-    let over = e.start + e.duration_min as u64 * 60 < now();
+    let over = e.ends_at() <= now();
     egui::Window::new(format!("📅 {}", e.title)).open(&mut open).collapsible(false).resizable(true).default_width(420.0).show_fill(ctx, |ui| {
         ui.label(RichText::new(format!("{} · {}", when(e.start), duration_text(e.duration_min))).strong());
         ui.label(RichText::new(tf!("Arranged by {}", e.created_by)).small().color(t.dim));
@@ -427,7 +453,7 @@ fn event_window(ctx: &egui::Context, e: &CalendarEvent, st: &mut CalendarUi, uid
         } else if can_rsvp {
             let mine = my_answer(e, uid);
             let full = e.max_people.is_some_and(|m| going.len() >= m as usize) && mine != Some(RsvpAnswer::Going);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for a in [RsvpAnswer::Going, RsvpAnswer::Maybe, RsvpAnswer::NotGoing] {
                     let on = mine == Some(a);
                     let enabled = !(a == RsvpAnswer::Going && full);
@@ -445,7 +471,13 @@ fn event_window(ctx: &egui::Context, e: &CalendarEvent, st: &mut CalendarUi, uid
         }
         if can_events {
             ui.separator();
-            ui.horizontal(|ui| {
+            if let Some(text) = status {
+                ui.label(RichText::new(text).strong());
+            }
+            ui.horizontal_wrapped(|ui| {
+                if can_invite && !over && ui.button(format!("👥 {}", t!("Invite people"))).clicked() {
+                    st.picker = Some(InvitePicker::existing(e.id));
+                }
                 if ui.button(t!("✏ Edit")).clicked() {
                     st.form = Some(EventForm::from_event(e, meet.as_ref().map(|m| m.0)));
                 }
@@ -461,7 +493,7 @@ fn event_window(ctx: &egui::Context, e: &CalendarEvent, st: &mut CalendarUi, uid
     }
 }
 
-fn form_window(ctx: &egui::Context, st: &mut CalendarUi, calendars: &[CalendarInfo], ch: ChannelId, places: &[(ChannelId, String)], send: &mut Vec<C2S>) {
+fn form_window(ctx: &egui::Context, st: &mut CalendarUi, calendars: &[CalendarInfo], ch: ChannelId, places: &[(ChannelId, String)], can_invite: bool, send: &mut Vec<C2S>) {
     use crate::updater::ShowFill;
     let Some(f) = &mut st.form else { return };
     let mut open = true;
@@ -553,11 +585,18 @@ fn form_window(ctx: &egui::Context, st: &mut CalendarUi, calendars: &[CalendarIn
         });
         ui.label(t!("Details:"));
         ui.add(egui::TextEdit::multiline(&mut f.description).hint_text(t!("Game, server, what to bring...")).char_limit(2000).desired_rows(4).desired_width(f32::INFINITY));
+        if can_invite {
+            let label = format!("👥 {} ({})", t!("Invite people"), f.invitees.len());
+            if ui.button(label).clicked() {
+                st.picker = Some(InvitePicker::draft(&f.invitees));
+            }
+        }
         if let Some(e) = &f.error {
             ui.label(RichText::new(e).color(crate::ui::RED));
         }
-        ui.horizontal(|ui| {
-            save = ui.add(egui::Button::new(RichText::new(t!("Save")).color(Color32::WHITE)).fill(accent())).clicked();
+        ui.horizontal_wrapped(|ui| {
+            let label = if f.invitees.is_empty() { t!("Save") } else { t!("Save & invite") };
+            save = ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(accent())).clicked();
             cancel = ui.button(t!("Cancel")).clicked();
         });
     });
@@ -579,7 +618,13 @@ fn form_window(ctx: &egui::Context, st: &mut CalendarUi, calendars: &[CalendarIn
                         created_uid: String::new(),
                         rsvps: Vec::new(),
                 };
-                send.push(if ch == SERVER_CALENDAR { C2S::SaveServerEvent { event, meet: f.meet } } else { C2S::SaveEvent { channel: ch, event } });
+                send.push(if !f.invitees.is_empty() {
+                    C2S::SaveEventWithInvites { channel: ch, event, meet: f.meet, invitees: std::mem::take(&mut f.invitees) }
+                } else if ch == SERVER_CALENDAR {
+                    C2S::SaveServerEvent { event, meet: f.meet }
+                } else {
+                    C2S::SaveEvent { channel: ch, event }
+                });
                 st.form = None;
             }
         }

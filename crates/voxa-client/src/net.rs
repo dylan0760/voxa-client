@@ -130,27 +130,17 @@ async fn run(
     TRAFFIC.sent(Cat::Chat, writer.last_size);
     let first: S2C = timeout(Duration::from_secs(15), reader.recv()).await.map_err(|_| anyhow::anyhow!("Server did not respond"))??;
     TRAFFIC.received(Cat::Chat, reader.last_size);
-    let token = match &first {
+    let uid = voxa_proto::identity::uid_from_public(&p.identity.public);
+    match &first {
         S2C::Refused(r) => return Ok(r.clone()),
-        S2C::Welcome { bulk_token, .. } => *bulk_token,
+        S2C::SignInRequired { uid: id, .. } | S2C::Welcome { your_uid: id, .. } if *id == uid => {}
         _ => return Ok("Unexpected server response".into()),
-    };
-    emit(NetEvent::Connected { server_addr: addr });
-    emit(NetEvent::Msg(first));
-
-    // Bulk connection (screen share & files), reconnected automatically while the
-    // control connection is alive.
-    let alive = Arc::new(AtomicBool::new(true));
-    {
-        let events = events.clone();
-        let ctx = ctx.clone();
-        let identity = p.identity.clone();
-        let alive = alive.clone();
-        let server_key = sec.remote_static.clone();
-        tokio::spawn(async move {
-            bulk_loop(addr, identity, server_key, token, bulk_rx, bulk_ctl_rx, events, ctx, alive, rate).await;
-        });
     }
+    emit(NetEvent::Connected { server_addr: addr });
+    // A protected identity can exchange sign-in messages and keepalives before
+    // Welcome. Only a successful Welcome starts the secondary connection.
+    let alive = Arc::new(AtomicBool::new(true));
+    let mut bulk = Some((bulk_rx, bulk_ctl_rx, p.identity, sec.remote_static, rate));
 
     let writer_task = tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(5));
@@ -172,22 +162,36 @@ async fn run(
         }
     });
 
+    let mut message = first;
     let reason = loop {
-        tokio::select! {
-            m = reader.recv::<S2C>() => match m.inspect(|_| TRAFFIC.received(Cat::Chat, reader.last_size)) {
-                Ok(S2C::Kicked(r)) => {
-                    break match r {
-                        LeaveReason::Kicked { by, reason } => format!("Kicked from server by {by}: {reason}"),
-                        LeaveReason::Banned { by, reason } => format!("Banned from server by {by}: {reason}"),
-                        LeaveReason::Disconnected(m) if !m.is_empty() => m,
-                        _ => "Disconnected by server".into(),
-                    };
-                }
-                Ok(m) => emit(NetEvent::Msg(m)),
+        match &message {
+            S2C::Welcome { your_uid, bulk_token, .. } if *your_uid == uid && bulk.is_some() => {
+                let (out, ctl, identity, server_key, rate) = bulk.take().unwrap();
+                tokio::spawn(bulk_loop(addr, identity, server_key, *bulk_token, out, ctl, events.clone(), ctx.clone(), alive.clone(), rate));
+            }
+            S2C::Refused(reason) => break reason.clone(),
+            S2C::Kicked(r) => {
+                break match r {
+                    LeaveReason::Kicked { by, reason } => format!("Kicked from server by {by}: {reason}"),
+                    LeaveReason::Banned { by, reason } => format!("Banned from server by {by}: {reason}"),
+                    LeaveReason::Disconnected(m) if !m.is_empty() => m.clone(),
+                    _ => "Disconnected by server".into(),
+                };
+            }
+            S2C::SignInRequired { uid: id, .. } if bulk.is_some() && *id == uid => {}
+            S2C::SignInRequired { .. } | S2C::Welcome { .. } => break "Unexpected server response".into(),
+            S2C::Pong(_) | S2C::Error(_) | S2C::Notice(_) => {}
+            _ if bulk.is_some() => break "Unexpected message before sign-in".into(),
+            _ => {}
+        }
+        emit(NetEvent::Msg(message));
+        message = tokio::select! {
+            m = reader.recv::<S2C>() => match m {
+                Ok(m) => { TRAFFIC.received(Cat::Chat, reader.last_size); m }
                 Err(e) => break format!("Connection lost ({e})"),
             },
             _ = shutdown.notified() => break "Disconnected".into(),
-        }
+        };
     };
     alive.store(false, Ordering::Relaxed);
     writer_task.abort();

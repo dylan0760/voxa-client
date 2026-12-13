@@ -35,6 +35,7 @@ pub struct AccountDlg {
     /// Made an account: sign in once more to remember this device.
     pub after_create: Option<(String, String)>,
     pub error: Option<String>,
+    pub notice: Option<String>,
 }
 
 impl Default for AccountDlg {
@@ -49,6 +50,7 @@ impl Default for AccountDlg {
             remember: true,
             after_create: None,
             error: None,
+            notice: None,
         }
     }
 }
@@ -93,14 +95,13 @@ fn qr(ui: &mut Ui, data: &str) {
 pub fn draw(app: &mut VoxaApp, ctx: &egui::Context) {
     let Some(mut d) = app.dlg.account.take() else { return };
     let mut open = true;
-    let close = false;
     let mut forget_token = false;
     let mut save_token: Option<String> = None;
     {
         let Some(s) = app.sess.as_mut() else { return };
         let key = account_key(&s.req.address, &s.my_uid);
         let token = app.settings.account_tokens.get(&key).map(|t| crate::protect::open(t));
-        let server = s.server.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        let server = s.signing_in.clone().or_else(|| s.server.as_ref().map(|i| i.name.clone())).unwrap_or_default();
         egui::Window::new(t!("🔐 Account & security")).collapsible(false).resizable(true).default_width(440.0).open(&mut open).show_centered(ctx, |ui| {
             ui.set_max_width(ui.available_width().min(520.0));
             let t = theme();
@@ -110,6 +111,9 @@ pub fn draw(app: &mut VoxaApp, ctx: &egui::Context) {
             };
             let policy = s.account_policy.unwrap_or_default();
             ui.label(RichText::new(tf!("Your account on {server}"; server = server)).strong().size(16.0));
+            if s.signing_in.is_some() {
+                ui.label(RichText::new(&s.req.address).small().color(t.dim));
+            }
             ui.label(RichText::new(t!("Each server has its own accounts. The password protects your identity here: someone with a copy of your identity key still needs it.")).small().color(t.dim));
             if acc.limited && !acc.reason.is_empty() {
                 ui.add_space(4.0);
@@ -118,6 +122,9 @@ pub fn draw(app: &mut VoxaApp, ctx: &egui::Context) {
             }
             if let Some(e) = &d.error {
                 ui.label(RichText::new(e).color(RED));
+            }
+            if let Some(note) = &d.notice {
+                ui.label(RichText::new(note).color(GREEN));
             }
             ui.separator();
             // Recovery codes, shown once.
@@ -167,7 +174,7 @@ pub fn draw(app: &mut VoxaApp, ctx: &egui::Context) {
                 });
                 return;
             }
-            let has = acc.username.is_some();
+            let has = acc.username.is_some() || s.signing_in.is_some();
             let page = if acc.signed_in && acc.must_change {
                 // After an administrator's reset: a new password first.
                 Page::ChangePassword
@@ -228,6 +235,7 @@ pub fn draw(app: &mut VoxaApp, ctx: &egui::Context) {
                             d.password.clear();
                             d.code.clear();
                             d.error = None;
+                            d.notice = None;
                         }
                         if ui.button(t!("Forgot password?")).clicked() {
                             d.page = Page::Forgot;
@@ -380,7 +388,9 @@ pub fn draw(app: &mut VoxaApp, ctx: &egui::Context) {
         app.settings.account_tokens.remove(&key);
         app.settings.save();
     }
-    if open && !close {
+    if open {
         app.dlg.account = Some(d);
+    } else if app.sess.as_ref().is_some_and(|s| s.signing_in.is_some()) {
+        app.disconnect("Sign-in cancelled");
     }
 }

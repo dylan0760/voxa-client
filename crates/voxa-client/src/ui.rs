@@ -969,6 +969,7 @@ fn mobile_layout(app: &mut VoxaApp, ui: &mut Ui, show_server: bool) {
     // the right panel closes first; from the chat it opens the channels, and from there
     // Voxa goes to the background (it stays connected).
     let back = ctx.input(|i| i.key_pressed(egui::Key::BrowserBack));
+    let login_open = app.dlg.account.is_some() && app.sess.as_ref().is_some_and(|s| s.signing_in.is_some());
     let closed = back
         && (egui::Popup::is_any_open(&ctx) && {
             egui::Popup::close_all(&ctx);
@@ -978,8 +979,11 @@ fn mobile_layout(app: &mut VoxaApp, ui: &mut Ui, show_server: bool) {
             || app.dlg.close_one()
             || app.sess.as_mut().is_some_and(|s| {
                 let cal = if s.server_calendar_open { &mut s.server_cal_ui } else { &mut s.cal_ui };
-                cal.form.take().is_some() || cal.open_event.take().is_some()
+                cal.picker.take().is_some() || cal.form.take().is_some() || cal.open_event.take().is_some()
             }));
+    if login_open && app.dlg.account.is_none() {
+        app.disconnect("Sign-in cancelled");
+    }
     if back && !closed {
         match app.mobile_drawer {
             Drawer::Right => app.mobile_drawer = Drawer::None,
@@ -1369,6 +1373,9 @@ fn server_menu(s: &Session, ui: &mut Ui, a: &mut Vec<Action>) {
     item(ui, true, t!("ℹ  Server Info"), Action::Select(Selection::Server));
     if s.account.is_some() {
         item(ui, true, t!("🔐  Account & Security…"), Action::Dialog(dialogs::Open::Account));
+    }
+    if !s.invitations.is_empty() {
+        item(ui, true, &format!("📨  {} ({})", t!("Event invitations"), s.invitations.len()), Action::Dialog(dialogs::Open::Invitations));
     }
     // "View as" (servers 1.30.0+): preview the server as other groups.
     if s.supports("1.30.0") && s.me().is_some_and(|m| s.real_server_perms_of(m) & perm::GROUP_MANAGE != 0) {
@@ -3181,16 +3188,18 @@ pub fn dm_window(app: &mut VoxaApp, ctx: &egui::Context) {
 }
 
 /// Everyone on the server who is not you: (uid, nickname, session if online).
-fn messages_people(s: &Session) -> (Vec<(String, String, ClientId)>, Vec<(String, String, u64)>) {
+pub(crate) fn messages_people(s: &Session) -> (Vec<(String, String, ClientId)>, Vec<(String, String, u64)>) {
     let mut online: Vec<&ClientInfo> = s.clients.values().filter(|c| c.uid != s.my_uid).collect();
     // The desktop client before the web page of the same person.
-    online.sort_by_key(|c| (c.nickname.to_lowercase(), c.platform == "Web"));
-    online.dedup_by(|a, b| a.uid == b.uid);
+    let mut seen = std::collections::HashSet::new();
+    online.sort_by_key(|c| c.platform == "Web");
+    online.retain(|c| seen.insert(c.uid.as_str()));
+    online.sort_by_key(|c| c.nickname.to_lowercase());
     let online: Vec<(String, String, ClientId)> = online.into_iter().map(|c| (c.uid.clone(), c.nickname.clone(), c.id)).collect();
     let mut offline: Vec<(String, String, u64)> = s
         .people
         .iter()
-        .filter(|p| p.uid != s.my_uid && !online.iter().any(|(u, _, _)| *u == p.uid))
+        .filter(|p| p.uid != s.my_uid && !seen.contains(p.uid.as_str()))
         .map(|p| (p.uid.clone(), p.nickname.clone(), p.last_seen))
         .collect();
     offline.sort_by_key(|p| p.1.to_lowercase());
