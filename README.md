@@ -26,6 +26,21 @@ server needs a newer version, Voxa tells you and opens the update window.
 
 ## Features
 
+### What's new in 1.43
+* **[Polls](#polls):** ask the people in a channel something with 📊 next to the message
+  box, and watch the votes come in. You can invite people who are not in the channel, or
+  not even online: they vote from their Inbox.
+* **[Inbox](#inbox):** a new button at the bottom left keeps the messages you have not
+  read yet, also those sent while you were away, and your invitations to events and
+  polls. It replaces the windows that used to pop up when you connected.
+* **GIFs in private messages:** send GIFs and pictures in a direct message like in a
+  channel, also to someone who is offline. They get them when they come online.
+* **Unread messages are remembered** when you close Voxa, and a chat only counts as read
+  once you can see it (not while Voxa is minimized or in the tray).
+
+Install **Voxa Server 1.33.0 or newer** for polls and for GIFs to people who are offline.
+Update your apps before updating a server that requires the latest client.
+
 ### What's new in 1.42
 * **[Event invitations](#event-invitations):** pick people when arranging a channel
   or server event, including people who are offline. They'll get a pop-up message in
@@ -110,7 +125,8 @@ protection. Update your apps before updating a server that requires the latest c
 
 ### Layout
 * **TeamSpeak 6 style:**
-  * Server rail on the far left. Drag your saved servers to put them in any order.
+  * Server rail on the far left. Drag your saved servers to put them in any order. The
+    [Inbox](#inbox) is near its bottom (1.43.0).
   * Channel tree with avatars and speaking rings.
   * "Voice Connected" card and your user panel (mute microphone, mute speakers,
     settings). In a channel the card shows a padlock (1.41.0): voice is always
@@ -314,6 +330,8 @@ Click your name at the bottom left to set your status. Voxa remembers it for nex
     Tenor or KLIPY page) posts the GIF itself. Your device downloads it and posts it like
     a picture, so it keeps working if the site removes it, and nobody else's device
     contacts the site.
+  * All of this works the same in direct messages and group chats. Someone who is offline
+    gets the GIF when they come online (1.43.0, Voxa Server 1.33.0+).
   * At most 10 MB per GIF. Long GIFs show their first 400 frames.
 * **Video links: YouTube, TikTok and X / Twitter** (1.35.0 for TikTok and X) get a
   preview card. Press ▶ to play the video inside Voxa, on the stage above the chat.
@@ -370,8 +388,9 @@ Click your name at the bottom left to set your status. Voxa remembers it for nex
   server delivers it when they come online.
   * The server keeps it encrypted until then and deletes it after delivery.
   * Undelivered messages are dropped after 30 days, and at most 100 can wait per person.
-  * When you come online, a window pops up showing who wrote, how many messages and
-    the latest one, with **Open** to read them. The taskbar button flashes too.
+  * **Pictures and GIFs** can be left as well (1.43.0, Voxa Server 1.33.0+). The server's
+    room for them is limited; if it is full, Voxa tells you.
+  * When you come online, they wait in your [Inbox](#inbox).
 * **Edit your messages** (Voxa Server 1.15.0+, *Edit own chat messages*): hover one of
   your channel or server chat messages ▸ ✏, right-click ▸ **Edit Message**, or press
   **Up** in an empty message box.
@@ -384,6 +403,49 @@ Click your name at the bottom left to set your status. Voxa remembers it for nex
     anyone's chat messages*.
   * *Clear entire chat history* adds a 🗑 button in the chat header that wipes a whole
     channel or server chat.
+
+### Inbox
+What is waiting for you on this server, like Discord's (1.43.0). Its button is at the
+bottom left, and a red number on it counts what you have not dealt with yet.
+* **Messages:** direct messages and group chats with something unread, also what was sent
+  while you were away, with who wrote and their latest messages. Click one to open the
+  chat; ✔ marks it as read, **✔ Mark all as read** all of them.
+* **Invites:** invitations to [events](#event-invitations) and [polls](#polls). You can
+  vote in a poll right there. **Dismiss** removes an invitation without answering it.
+* **New invitations, and messages from while you were away,** are announced next to the
+  button for 10 seconds (on phones at the top), with a sound and a flashing taskbar
+  button. No window covers what you are doing any more. While you are on *Do not disturb*
+  only the number changes.
+* Unread messages are still there after you restart Voxa. How many there are is kept on
+  your device only, encrypted like your direct messages.
+
+### Polls
+For the chat of a channel (Voxa 1.43+, Server 1.33+), on Windows and Android:
+* **Start one:** 📊 next to the message box (on phones ➕ ▸ **Start a poll**). Write a
+  question and 2 to 10 answers, and choose:
+  * whether people can pick **several answers**;
+  * whether it is **anonymous**. Otherwise everyone who can see the poll can also see who
+    voted for what (**👥 Who voted**). The poll says which it is before anyone votes;
+  * how long it **runs**: from an hour to two weeks (a day unless you change it), or until
+    someone ends it.
+* **Vote:** click an answer. With several answers, tick them and press **Vote**. You can
+  change or remove your vote while the poll runs. The results are there from the start and
+  change as people vote.
+* **Invite people:** pick up to 32 at a time, online or offline, when you start a poll or
+  later with **👤 Invite people**. They find it in their [Inbox](#inbox) and vote there
+  without joining the channel. They only get this one poll, nothing else from the channel.
+  Only the person who started a poll can invite. The invitation shows for people who may
+  see the channel and vote in polls there.
+* **End it early:** the person who started it, or a moderator (*Delete anyone's chat
+  messages*). Deleting the message deletes the poll. A poll can't be edited.
+* **Permissions**, per channel: *Vote in polls* and *Create polls*. Normal members have
+  both by default; Guests can see polls but not vote.
+* **Good to know:**
+  * Each **identity** has one vote. Someone who uses several identities can vote with each
+    of them, so don't settle anything serious with a poll everyone can join.
+  * Nobody can look up the votes of an anonymous poll in Voxa, not even administrators.
+    The server does have to remember which identity chose what (encrypted), so you still
+    trust whoever runs it.
 
 ### Video calls (Voxa Server 1.21.0+)
 * **Your camera in your channel**, like Discord: 📷 in the voice card or above the chat
@@ -457,15 +519,16 @@ calendar**:
    Send**. You need permission to see and organise events there and to send private
    messages. Voxa reports how many invitations were sent or skipped. A DM block in
    either direction also blocks invitations.
-3. **Event invitations** pops up immediately for someone online, or after they next
-   connect and sign in. **Open event** shows the current details and the usual
-   **Going / Maybe / Can't** choices. A channel event may ask you to **Join** first.
-   Normal channel passwords, permissions and attendance limits still apply.
+3. The invitation arrives in their **[Inbox](#inbox) ▸ Invites** (1.43.0; Voxa 1.42 opens
+   a window), immediately or after they next connect and sign in. **Open event** shows the
+   current details and the usual **Going / Maybe / Can't** choices. A channel event may
+   ask you to **Join** first. Normal channel passwords, permissions and attendance limits
+   still apply.
 
-**Close** leaves invitations for later, under the server menu → **Event invitations**.
-**Dismiss** clears one without responding. Opening an invitation doesn't reserve a
-place. The server keeps pending invitations encrypted for up to 30 days, and skips
-cancelled or finished events. The web admin page shows a notice; use the app to reply.
+An invitation stays there until you open the event or choose **Dismiss**, which clears
+it without responding. Opening an invitation doesn't reserve a place. The server keeps
+pending invitations encrypted for up to 30 days, and skips cancelled or finished events.
+The web admin page shows a notice; use the app to reply.
 
 ### Screen sharing
 * **What you can share:** a whole screen or a single application, up to **60 fps**.
@@ -658,8 +721,9 @@ The same Voxa as on Windows, for phones and tablets (Android 8.0 or newer; arm64
 x86_64 for Chromebooks).
 * **Laid out like Discord's app** (1.31.0): the chat fills the screen.
   * **☰ at the top left** (or swiping right) slides in the servers (🏠 Home, your
-    servers, ➕, bookmarks, identities, settings) next to the channel list, with the
-    voice card and your own panel at the bottom.
+    servers, ➕, the [Inbox](#inbox), bookmarks, identities, settings) next to the channel
+    list, with the voice card and your own panel at the bottom. A red dot on ☰ means
+    something waits in the Inbox (1.43.0).
   * **👥 at the top right** (or swiping left) slides in the info and 👥 People.
   * Tap the dimmed chat or swipe back to close a panel. Joining a channel or opening a
     conversation closes it by itself; tapping someone in the channel list shows who they
@@ -682,8 +746,8 @@ x86_64 for Chromebooks).
     every phone as Windows).
   * 1.33.1: every dialog is a page as wide as the screen that scrolls down. Forms put
     each label above its box (full width), and text wraps instead of running under the
-    boxes or off the screen. Small pop-ups (signing in to the web page, messages from
-    while you were away, the avatar editor) are pages too.
+    boxes or off the screen. Small pop-ups (signing in to the web page, the avatar
+    editor) are pages too, and so is the Inbox (1.43.0).
   * 1.34.1: these pages and the side panels are solid, never see-through. With the
     two-tone themes and **Your picture** they are black (white on the light two-tone
     themes, whose text is dark), so the background no longer shows through the text.
@@ -761,7 +825,8 @@ Lossless channels need about 0.8–1.5 Mbit/s per listener, sent by the server.
   next to it) before starting with defaults, so your identities can be recovered.
 * **Direct messages** are stored in `%APPDATA%\Voxa\dm`, encrypted with ChaCha20-Poly1305
   under a random key that Windows data protection guards for your account. Each file is
-  bound to its server, so it can't be read under another server or by another user.
+  bound to its server, so it can't be read under another server or by another user. How
+  many messages you have not read yet is kept there in the same way (1.43.0).
 * **Updates** are only installed from github.com, and only if they match the SHA-256
   checksum GitHub publishes. Windows' own `msiexec` installs them.
 * **Invisible means invisible** (Voxa Server 1.17.0+): the server leaves you out of
@@ -812,6 +877,9 @@ Tests:
   * `feature_test` (codecs and the version requirement);
   * `spacer_test` (separators);
   * `group_test`, `video_test` and `calendar_test` (group chats, video, calendar);
+  * `poll_test` (polls and their invitations; Voxa Server 1.33.0+);
+  * `gif_test` (GIF search with a stand-in for the GIF service, and a GIF to someone who is
+    offline; the settings it needs in `server.toml` are at the top of the file);
   * `names_test` (unique names and the platform shown for a person; Voxa Server 1.26.0+);
   * `game_presence_test` (what someone is playing reaches the others, also people who
     connect later; Voxa Server 1.31.0+, `--hold <seconds>` keeps the player connected);

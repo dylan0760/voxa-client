@@ -57,6 +57,8 @@ mod highlight;
 mod hotkeys;
 #[path = "../../voxa-client/src/icon.rs"]
 mod icon;
+#[path = "../../voxa-client/src/inbox.rs"]
+mod inbox;
 #[path = "../../voxa-client/src/instance.rs"]
 mod instance;
 #[path = "../../voxa-client/src/launch.rs"]
@@ -71,6 +73,8 @@ mod markdown;
 mod net;
 #[path = "../../voxa-client/src/player.rs"]
 mod player;
+#[path = "../../voxa-client/src/polls.rs"]
+mod polls;
 #[path = "../../voxa-client/src/protect.rs"]
 mod protect;
 #[path = "../../voxa-client/src/share_picker.rs"]

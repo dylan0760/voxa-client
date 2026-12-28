@@ -74,6 +74,13 @@ pub enum ImageSource {
     Link(String),
 }
 
+/// Where a picture goes: to a chat, or to someone who is offline (by their unique ID).
+/// The server keeps the second until they come online (1.33.0+).
+pub enum SendTo {
+    Chat(TextTarget),
+    Offline(String),
+}
+
 pub struct ChatImages {
     pub cache: Arc<Mutex<HashMap<u64, ImgState>>>,
     pub sends: Arc<Mutex<BTreeMap<u32, ImageSend>>>,
@@ -91,7 +98,7 @@ impl Default for ChatImages {
 
 impl ChatImages {
     /// Starts preparing and sending an image in the background.
-    pub fn send(&mut self, bulk: mpsc::Sender<BulkC2S>, target: TextTarget, src: ImageSource) {
+    pub fn send(&mut self, bulk: mpsc::Sender<BulkC2S>, to: SendTo, src: ImageSource) {
         let id = self.next_send;
         self.next_send = self.next_send.wrapping_add(1).max(FIRST_SEND_ID);
         let name = match &src {
@@ -107,8 +114,11 @@ impl ChatImages {
                 if image_kind(&data) == Some("gif") {
                     crate::gifs::add_recent(&data);
                 }
-                bulk.blocking_send(BulkC2S::ChatImage { id, target, name, width: w, height: h, data })
-                    .map_err(|_| "Not connected".to_string())
+                let msg = match to {
+                    SendTo::Chat(target) => BulkC2S::ChatImage { id, target, name, width: w, height: h, data },
+                    SendTo::Offline(uid) => BulkC2S::ChatImageTo { id, uid, name, width: w, height: h, data },
+                };
+                bulk.blocking_send(msg).map_err(|_| "Not connected".to_string())
             });
             if let Err(e) = res {
                 if let Some(s) = sends.lock().get_mut(&id) {

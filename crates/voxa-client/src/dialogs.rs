@@ -49,20 +49,15 @@ pub enum Open {
     ForgetClient(String, String),
     /// Your account on this server (sign in, MFA, recovery).
     Account,
-    Invitations,
+    Inbox(crate::inbox::Tab),
+    /// Starting a poll in a channel, inviting people to one, and who voted in it.
+    Poll(ChannelId),
+    PollPeople(crate::polls::Key),
+    PollVoters(crate::polls::Key),
     /// An administrator resets someone's account password (uid, nickname).
     ResetAccount(String, String),
     /// Preview the server as other server groups.
     ViewAs,
-}
-
-/// Someone who sent direct messages while you were offline.
-pub struct OfflineSender {
-    pub uid: String,
-    pub name: String,
-    pub count: usize,
-    /// Their latest message.
-    pub last: String,
 }
 
 pub struct ConnectDlg {
@@ -315,9 +310,10 @@ pub struct Dialogs {
     pub link_prompt: Option<String>,
     /// A web admin page asking to be signed in, and the identity to use.
     pub web_login: Option<(crate::weblogin::WebLogin, usize)>,
-    /// Who wrote while you were offline (shown once after connecting).
-    pub offline: Option<Vec<OfflineSender>>,
-    pub invitations: bool,
+    pub inbox: Option<crate::inbox::Tab>,
+    pub poll: Option<crate::polls::PollForm>,
+    pub poll_people: Option<crate::polls::PollPeople>,
+    pub poll_voters: Option<crate::polls::PollVoters>,
     pub avatar: Option<crate::avatar_editor::AvatarDlg>,
     pub error: Option<String>,
 }
@@ -335,10 +331,12 @@ impl Dialogs {
             )*};
         }
         close!(error, link_prompt, web_login, fingerprint, delete_msg, forget, reset_account, account_reset, view_as, clear_chat, channel_password, away, talk_request, nickname, description);
-        close!(ban_client, kick, poke, privkey_use, privkey_create, delete_channel, clone_channel, client_perms, avatar, share, offline, files, account);
-        if std::mem::take(&mut self.invitations) {
+        close!(ban_client, kick, poke, privkey_use, privkey_create, delete_channel, clone_channel, client_perms, avatar, share, files, account);
+        // Choosing whom to invite is on top of the poll being written.
+        if self.poll.as_mut().is_some_and(|p| p.picker.take().is_some()) {
             return true;
         }
+        close!(poll, poll_people, poll_voters, inbox);
         if self.transfers || self.conn_info || self.about || self.update {
             (self.transfers, self.conn_info, self.about, self.update) = (false, false, false, false);
             return true;
@@ -353,8 +351,8 @@ impl Dialogs {
             ($($f:ident),*) => { false $(|| self.$f.is_some())* };
         }
         open!(error, link_prompt, web_login, fingerprint, delete_msg, forget, reset_account, account_reset, view_as, clear_chat, channel_password, away, talk_request, nickname, description)
-            || open!(ban_client, kick, poke, privkey_use, privkey_create, delete_channel, clone_channel, client_perms, avatar, share, offline, files, account)
-            || self.invitations
+            || open!(ban_client, kick, poke, privkey_use, privkey_create, delete_channel, clone_channel, client_perms, avatar, share, files, account)
+            || open!(poll, poll_people, poll_voters, inbox)
             || self.transfers
             || self.conn_info
             || self.about
@@ -364,8 +362,10 @@ impl Dialogs {
 
     pub fn close_session_dialogs(&mut self) {
         self.delete_msg = None;
-        self.offline = None;
-        self.invitations = false;
+        self.inbox = None;
+        self.poll = None;
+        self.poll_people = None;
+        self.poll_voters = None;
         self.pokes.clear();
         self.account = None;
         self.forget = None;
@@ -543,7 +543,16 @@ impl Dialogs {
             Open::ResetAccount(uid, name) => self.reset_account = Some((uid, name, false)),
             Open::ViewAs => self.view_as = Some(s.view_as.clone().unwrap_or_else(|| vec![GUEST_GROUP])),
             Open::Account => self.account = Some(Default::default()),
-            Open::Invitations => self.invitations = true,
+            Open::Inbox(tab) => self.inbox = Some(tab),
+            Open::Poll(ch) => {
+                // A poll already being written stays, and goes to this channel.
+                self.poll.get_or_insert_with(|| crate::polls::PollForm::new(ch)).channel = ch;
+            }
+            Open::PollPeople(key) => self.poll_people = Some(crate::polls::PollPeople::new(key)),
+            Open::PollVoters(key) => {
+                s.conn.send(C2S::GetPollVoters { channel: key.0, id: key.1 });
+                self.poll_voters = Some(crate::polls::PollVoters::new(key));
+            }
             Open::ClientPerms(id) => {
                 if let Some(c) = s.clients.get(&id) {
                     s.conn.send(C2S::GetClientPerms(c.uid.clone()));
@@ -721,12 +730,8 @@ pub fn draw_all(app: &mut VoxaApp, ctx: &egui::Context) {
     share_dialog(app, ctx);
     small_dialogs(app, ctx);
     chat_dialogs(app, ctx);
-    // Login, a channel password and messages received while offline take precedence.
-    if app.dlg.invitations && app.dlg.account.is_none() && app.dlg.channel_password.is_none()
-        && app.dlg.offline.is_none() && app.dlg.error.is_none() && app.whats_new.is_none()
-    {
-        crate::calendar::invitations_window(app, ctx);
-    }
+    crate::inbox::show(app, ctx);
+    crate::polls::windows(app, ctx);
 }
 
 // ---------------------------------------------------------------- connect & bookmarks
@@ -3078,48 +3083,6 @@ fn small_dialogs(app: &mut VoxaApp, ctx: &egui::Context) {
         }
     }
     crate::avatar_editor::show(app, ctx);
-    // Direct messages that arrived while you were offline.
-    if let Some(list) = app.dlg.offline.take() {
-        let mut open = true;
-        let mut close = false;
-        let mut opened: Option<(String, String)> = None;
-        let total: usize = list.iter().map(|x| x.count).sum();
-        egui::Window::new(t!("📬 Messages while you were away"))
-            .id(egui::Id::unique("offline_messages"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show_centered(ctx, |ui| {
-            ui.set_min_width(ui.available_width().min(380.0));
-            ui.label(RichText::new(tf!("You got {total} direct message{} while you were offline:", if total == 1 || voxa_proto::i18n::current() != "en" { "" } else { "s" }; total = total)).strong());
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for x in &list {
-                    ui.horizontal(|ui| {
-                        crate::ui::avatar_small(ui, 30.0, &x.name, &x.uid);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(format!("{} · {} message{}", x.name, x.count, if x.count == 1 { "" } else { "s" })).strong());
-                            ui.label(RichText::new(crate::share_picker::ellipsize(&x.last.replace('\n', " "), 70)).small().weak());
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(t!("💬 Open")).clicked() {
-                                opened = Some((x.uid.clone(), x.name.clone()));
-                            }
-                        });
-                    });
-                    ui.separator();
-                }
-            });
-            close = ui.button(t!("Close")).clicked();
-        });
-        let keep = open && !close && opened.is_none();
-        if let Some((uid, name)) = opened {
-            crate::ui::apply(app, crate::ui::Action::OpenDm(uid, name));
-        }
-        if keep {
-            app.dlg.offline = Some(list);
-        }
-    }
     // A web admin page asking to be signed in with an identity of this Voxa.
     if let Some((w, mut identity)) = app.dlg.web_login.take() {
         let mut open = true;

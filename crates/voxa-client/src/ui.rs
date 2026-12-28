@@ -30,6 +30,10 @@ pub enum Action {
     OpenPrivate(ClientId),
     /// Opens the direct message conversation with a person (online or not): (uid, name).
     OpenDm(String, String),
+    /// Shows a conversation from the Inbox.
+    OpenChat(DmId),
+    /// Opens or closes the Inbox.
+    Inbox,
     SetTab(ChatKey),
     CloseTab(crate::app::DmId),
     Watch(ClientId, bool),
@@ -86,6 +90,8 @@ pub enum Action {
     People,
     Attach,
     UsedEmoji(String),
+    /// Sends a picture or GIF file to a chat. Direct messages go to the person of the
+    /// conversation the action is for, also while they are offline.
     SendImage(TextTarget, crate::chat_images::ImageSource),
     PlayVideo(crate::links::Video, String),
     PickImages(TextTarget),
@@ -697,7 +703,7 @@ fn avatar(ui: &mut Ui, size: f32, name: &str, uid: &str, ring: Option<Color32>) 
 }
 
 /// Flat icon button as used throughout the TS6 style UI.
-fn icon_button(ui: &mut Ui, icon: &str, tip: &str, active_color: Option<Color32>) -> egui::Response {
+pub(crate) fn icon_button(ui: &mut Ui, icon: &str, tip: &str, active_color: Option<Color32>) -> egui::Response {
     let t = theme();
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let bg = if resp.hovered() { t.hover } else { Color32::TRANSPARENT };
@@ -725,7 +731,7 @@ pub fn fmt_date(ts: u64) -> String {
     chrono::Local.timestamp_opt(ts as i64, 0).single().map(|t| format!("{} {}", t.format("%Y-%m-%d"), t.format(clock_format()))).unwrap_or_default()
 }
 
-fn fmt_day_time(ts: u64) -> String {
+pub(crate) fn fmt_day_time(ts: u64) -> String {
     use chrono::TimeZone;
     let Some(t) = chrono::Local.timestamp_opt(ts as i64, 0).single() else { return String::new() };
     if t.date_naive() == chrono::Local::now().date_naive() {
@@ -793,11 +799,20 @@ pub fn draw(app: &mut VoxaApp, ui: &mut Ui) {
     keepalive(app, &ctx);
     // Android: Voxa's own file browser, and what was chosen in it.
     crate::files::browser_ui(&ctx);
-    if let Some((kind, files)) = crate::files::take(|k| matches!(k, crate::files::PickKind::Images(_) | crate::files::PickKind::Attach)) {
+    if let Some((kind, files)) = crate::files::take(|k| matches!(k, crate::files::PickKind::Images(_) | crate::files::PickKind::DmImages(_) | crate::files::PickKind::Attach)) {
         match kind {
             crate::files::PickKind::Images(target) => {
                 for f in files {
                     app.actions.push(Action::SendImage(target, crate::chat_images::ImageSource::File(f)));
+                }
+            }
+            crate::files::PickKind::DmImages(uid) => {
+                let dm = app.sess.as_ref().and_then(|s| s.dms.iter().position(|d| d.uid == uid));
+                for f in files {
+                    if let Some(id) = dm {
+                        let send = Action::SendImage(TextTarget::Private(0), crate::chat_images::ImageSource::File(f));
+                        app.actions.push(Action::InDm(id, Box::new(send)));
+                    }
                 }
             }
             _ => {
@@ -1095,7 +1110,7 @@ fn mobile_home(app: &mut VoxaApp, ui: &mut Ui) {
     let t = theme();
     egui::Panel::top("m_home_head").frame(Frame::new().fill(t.inner(t.main)).inner_margin(Margin::symmetric(10, 8))).show(ui, |ui| {
         ui.horizontal(|ui| {
-            if icon_button(ui, "☰", t!("Servers and channels"), None).clicked() {
+            if drawer_button(ui, app.sess.as_ref()).clicked() {
                 app.mobile_drawer = Drawer::Left;
             }
             ui.label(RichText::new(t!("Voxa")).strong().size(18.0));
@@ -1116,6 +1131,15 @@ fn mobile_home(app: &mut VoxaApp, ui: &mut Ui) {
         });
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| home_column(app, ui));
     });
+}
+
+/// ☰ on phones, with a dot while something waits in the Inbox (its button is in there).
+fn drawer_button(ui: &mut Ui, s: Option<&Session>) -> egui::Response {
+    let r = icon_button(ui, "☰", t!("Servers and channels"), None);
+    if s.is_some_and(|s| s.unread_messages() + s.open_invites() > 0) {
+        ui.painter().circle_filled(r.rect.right_top() + egui::vec2(-5.0, 6.0), 4.5, RED);
+    }
+    r
 }
 
 /// The phone's Home buttons: what the server rail holds on Windows.
@@ -1174,7 +1198,51 @@ fn rail_button(ui: &mut Ui, label: &str, tip: &str, selected: bool, fill: Color3
     resp.on_hover_text(tip)
 }
 
+/// The bar on the far left: Home and the servers (scrolling when there are many), and
+/// what belongs to Voxa itself at the bottom.
 fn rail(app: &mut VoxaApp, ui: &mut Ui) {
+    let t = theme();
+    let a = &mut app.actions;
+    let update = app.updater.available();
+    let bottom = ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if let Some(rel) = &update {
+            if rail_button(ui, "⬆", &format!("Voxa {} is available - click to update", rel.version), false, GREEN, true).clicked() {
+                a.push(Action::Dialog(dialogs::Open::Updates));
+            }
+        }
+        if rail_button(ui, "?", "About Voxa", false, t.inner(t.rail), true).clicked() {
+            a.push(Action::Dialog(dialogs::Open::About));
+        }
+        if rail_button(ui, "⚙", "Settings", false, t.inner(t.rail), true).clicked() {
+            a.push(Action::Dialog(dialogs::Open::Options));
+        }
+        if rail_button(ui, "👤", "Identities", false, t.inner(t.rail), true).clicked() {
+            a.push(Action::Dialog(dialogs::Open::Identities));
+        }
+        if rail_button(ui, "📑", "Bookmarks", false, t.inner(t.rail), true).clicked() {
+            a.push(Action::Dialog(dialogs::Open::Bookmarks));
+        }
+        if let Some(s) = app.sess.as_ref().filter(|s| s.welcomed) {
+            let open = app.dlg.inbox.is_some();
+            let r = rail_button(ui, "", t!("Inbox"), open, t.inner(t.rail), true);
+            crate::inbox::icon(ui, r.rect.center(), 19.0, if open || r.hovered() { Color32::WHITE } else { ui.visuals().text_color() });
+            crate::inbox::badge(ui, r.rect, s.unread_messages() + s.open_invites());
+            app.inbox_button = r.rect;
+            if r.clicked() {
+                a.push(Action::Inbox);
+            }
+        }
+        ui.cursor().bottom()
+    });
+    let mut servers = ui.max_rect();
+    servers.set_bottom(bottom.inner.max(servers.top()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(servers), |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| rail_servers(app, ui));
+    });
+}
+
+fn rail_servers(app: &mut VoxaApp, ui: &mut Ui) {
     let t = theme();
     let a = &mut app.actions;
     let connected_addr = app.sess.as_ref().map(|s| s.req.address.clone());
@@ -1237,26 +1305,6 @@ fn rail(app: &mut VoxaApp, ui: &mut Ui) {
         if r.clicked() {
             a.push(Action::Dialog(dialogs::Open::Connect));
         }
-        let update = app.updater.available();
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-            if let Some(rel) = &update {
-                if rail_button(ui, "⬆", &format!("Voxa {} is available - click to update", rel.version), false, GREEN, true).clicked() {
-                    a.push(Action::Dialog(dialogs::Open::Updates));
-                }
-            }
-            if rail_button(ui, "?", "About Voxa", false, t.inner(t.rail), true).clicked() {
-                a.push(Action::Dialog(dialogs::Open::About));
-            }
-            if rail_button(ui, "⚙", "Settings", false, t.inner(t.rail), true).clicked() {
-                a.push(Action::Dialog(dialogs::Open::Options));
-            }
-            if rail_button(ui, "👤", "Identities", false, t.inner(t.rail), true).clicked() {
-                a.push(Action::Dialog(dialogs::Open::Identities));
-            }
-            if rail_button(ui, "📑", "Bookmarks", false, t.inner(t.rail), true).clicked() {
-                a.push(Action::Dialog(dialogs::Open::Bookmarks));
-            }
-        });
     });
 }
 
@@ -1374,8 +1422,8 @@ fn server_menu(s: &Session, ui: &mut Ui, a: &mut Vec<Action>) {
     if s.account.is_some() {
         item(ui, true, t!("🔐  Account & Security…"), Action::Dialog(dialogs::Open::Account));
     }
-    if !s.invitations.is_empty() {
-        item(ui, true, &format!("📨  {} ({})", t!("Event invitations"), s.invitations.len()), Action::Dialog(dialogs::Open::Invitations));
+    if s.open_invites() > 0 {
+        item(ui, true, &format!("📨  {} ({})", t!("Invites"), s.open_invites()), Action::Dialog(dialogs::Open::Inbox(crate::inbox::Tab::Invites)));
     }
     // "View as" (servers 1.30.0+): preview the server as other groups.
     if s.supports("1.30.0") && s.me().is_some_and(|m| s.real_server_perms_of(m) & perm::GROUP_MANAGE != 0) {
@@ -2732,7 +2780,7 @@ fn main_view(app: &mut VoxaApp, ui: &mut Ui) {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     // Phones: ☰ at the top left slides in the servers and channels.
-                    if is_mobile(ui.ctx()) && icon_button(ui, "☰", t!("Servers and channels"), None).clicked() {
+                    if is_mobile(ui.ctx()) && drawer_button(ui, Some(s)).clicked() {
                         a.push(Action::MobileDrawer(Drawer::Left));
                     }
                     ui.add(egui::Label::new(RichText::new(&title).strong().size(16.0)).truncate()).on_hover_text(&title);
@@ -2952,6 +3000,9 @@ pub(crate) fn show_dm(s: &mut Session, dm: DmId, popped: bool) {
         s.dm_win.focus_now = true;
     } else {
         s.tab = ChatKey::Dm(dm);
+        // A calendar would cover it.
+        s.calendar_open = false;
+        s.server_calendar_open = false;
     }
 }
 
@@ -3460,6 +3511,7 @@ fn conversation_view(s: &mut Session, ui: &mut Ui, sel: DmId, wa: &mut Vec<Actio
     let t = theme();
     let group = s.dms[sel].group.clone();
     let left = s.dms[sel].left;
+    let takes_images = s.dm_takes_images(sel);
     let online = s.dm_online(sel).is_some();
     egui::Panel::top("dm_head").frame(Frame::new().fill(t.inner(t.main)).inner_margin(Margin::symmetric(14, 10))).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -3530,7 +3582,7 @@ fn conversation_view(s: &mut Session, ui: &mut Ui, sel: DmId, wa: &mut Vec<Actio
     }
     // Images dropped on the window go to this conversation.
     let target = s.dm_target(sel);
-    if online || (group.is_some() && !left && s.supports("1.19.0")) {
+    if takes_images {
         let dropped: Vec<std::path::PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| crate::chat_images::is_image_path(p)).collect());
         for p in dropped {
             wa.push(Action::SendImage(target, crate::chat_images::ImageSource::File(p)));
@@ -3705,22 +3757,30 @@ fn message_actions(ui: &mut Ui, row: &egui::Response, bg: egui::layers::ShapeIdx
     }
 }
 
+/// A message in one line: its first real line without the Markdown marks (** ` ~~ ...),
+/// or what it is when it is not text.
+pub(crate) fn one_line(text: &str) -> String {
+    if voxa_proto::direct::clip_id(text).is_some() {
+        return format!("▶ {}", t!("Video message"));
+    }
+    if let Some(r) = ImageRef::parse(text) {
+        return format!("📷 {}", r.name);
+    }
+    if parse_call(text).is_some() {
+        return format!("📞 {}", t!("Call"));
+    }
+    let line = text.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("```")).unwrap_or("");
+    crate::markdown::spans(line.trim_start_matches(['#', '>', '-', ' '])).into_iter().map(|s| s.text).collect()
+}
+
 /// "📌 Pinned (n)" bar above the chat: the newest pin, click to see them all.
-fn pinned_bar(ui: &mut Ui, pins: &[PinnedMessage], open: &mut bool, can_pin: bool, target: TextTarget, a: &mut Vec<Action>) {
+/// `special` draws messages that are more than text (polls) and says whether it did.
+#[allow(clippy::too_many_arguments)]
+fn pinned_bar(ui: &mut Ui, pins: &[PinnedMessage], open: &mut bool, can_pin: bool, target: TextTarget, a: &mut Vec<Action>, mut special: impl FnMut(&mut Ui, &ChatMessage, &mut Vec<Action>) -> bool) {
     if pins.is_empty() {
         return;
     }
     let t = theme();
-    let preview = |text: &str| -> String {
-        match ImageRef::parse(text) {
-            Some(r) => format!("📷 {}", r.name),
-            // First real line, without the Markdown marks (** ` ~~ ...).
-            None => {
-                let line = text.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("```")).unwrap_or("");
-                crate::markdown::spans(line.trim_start_matches(['#', '>', '-', ' '])).into_iter().map(|s| s.text).collect()
-            }
-        }
-    };
     ui.add_space(4.0);
     Frame::new().fill(t.card).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -3732,7 +3792,7 @@ fn pinned_bar(ui: &mut Ui, pins: &[PinnedMessage], open: &mut bool, can_pin: boo
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(if *open { "▲" } else { "▼" }).color(t.dim));
                     if !*open {
-                        let line = format!("{}: {}", latest.message.from_name, preview(&latest.message.text));
+                        let line = format!("{}: {}", latest.message.from_name, one_line(&latest.message.text));
                         ui.add(egui::Label::new(RichText::new(line).color(t.dim)).truncate());
                     }
                 });
@@ -3760,11 +3820,13 @@ fn pinned_bar(ui: &mut Ui, pins: &[PinnedMessage], open: &mut bool, can_pin: boo
                             });
                         }
                     });
-                    match ImageRef::parse(&m.text) {
-                        Some(_) => {
-                            ui.label(preview(&m.text));
+                    if !special(ui, m, a) {
+                        match ImageRef::parse(&m.text) {
+                            Some(_) => {
+                                ui.label(one_line(&m.text));
+                            }
+                            None => message_text(ui, &m.text, (m.id, 0x9105)),
                         }
-                        None => message_text(ui, &m.text, (m.id, 0x9105)),
                     }
                     ui.label(RichText::new(tf!("Pinned by {} · {}", p.pinned_by, fmt_day_time(p.pinned_at))).small().color(t.dim));
                     ui.add_space(6.0);
@@ -4032,13 +4094,21 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
         s.gif.upload(&s.conn, vec![(name, data, Vec::new())]);
         s.log(EventKind::Info, t!("Adding the GIF to the server's library…").to_string());
     }
-    // Images go through the server: not possible for someone who is offline.
     let can_images = s.supports("1.5.0")
         && match s.tab {
-            ChatKey::Dm(id) if s.dms.get(id).is_some_and(|d| d.group.is_some()) => s.supports("1.19.0") && !s.dms[id].left,
-            ChatKey::Dm(id) => s.dm_online(id).is_some(),
+            ChatKey::Dm(id) => s.dm_takes_images(id),
             _ => true,
         };
+    let window = ui.ctx().viewport_id();
+    // Read once it can be seen: not while the window waits in the taskbar or the tray.
+    let seen = if window == egui::ViewportId::ROOT { s.chat_seen } else { !s.dm_win.minimized };
+    // Polls in a channel's chat (servers 1.33.0+), and what I may do with them.
+    let poll_of = |polls: &crate::polls::Polls, id: MessageId| match target {
+        TextTarget::Channel(ch) if polls.get((ch, id)).is_some() => Some((ch, id)),
+        _ => None,
+    };
+    let poll_rights = s.poll_rights(my_channel);
+    let can_poll = matches!(target, TextTarget::Channel(_)) && s.can_start_poll();
     // Mirrors the server: server chat uses server-wide permissions, channel chat also
     // the channel group. Own messages can always be deleted.
     // Direct messages live only on this PC: any of them can be deleted (from here).
@@ -4047,7 +4117,7 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
     let can_pin = s.supports("1.8.0") && !matches!(target, TextTarget::Private(_) | TextTarget::Group(_)) && s.chat_perm(target, perm::CHAT_PIN);
     // Editing your own messages (servers 1.15.0+, "Edit own chat messages").
     let can_edit = s.supports("1.15.0") && !matches!(target, TextTarget::Private(_) | TextTarget::Group(_)) && s.chat_perm(target, perm::CHAT_EDIT_OWN);
-    let editable = |m: &ChatMessage| can_edit && m.id != 0 && m.from_uid == s.my_uid && ImageRef::parse(&m.text).is_none();
+    let editable = |m: &ChatMessage, poll: bool| can_edit && !poll && m.id != 0 && m.from_uid == my_uid && ImageRef::parse(&m.text).is_none();
     // Up in an empty message box edits your last message.
     let last_own: Option<(MessageId, String)> = if can_edit {
         let log = match s.tab {
@@ -4056,7 +4126,7 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
             ChatKey::Dm(_) => None,
         };
         log.and_then(|l| l.lines.iter().rev().find_map(|x| match x {
-            ChatLine::Msg(m) if editable(m) => Some((m.id, m.text.clone())),
+            ChatLine::Msg(m) if editable(m, poll_of(&s.polls, m.id).is_some()) => Some((m.id, m.text.clone())),
             _ => None,
         }))
     } else {
@@ -4103,8 +4173,25 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
         let bar_top = ui.cursor().top();
         Frame::new().fill(t.card).corner_radius(10).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if matches!(target, TextTarget::Channel(_)) && icon_button(ui, "➕", t!("Upload a file to the channel"), None).clicked() {
-                    a.push(Action::Attach);
+                let poll = Action::Dialog(dialogs::Open::Poll(my_channel));
+                if can_poll && is_mobile(ui.ctx()) {
+                    // No room for one more button on a phone.
+                    let plus = icon_button(ui, "➕", &format!("{} / {}", t!("Upload a file to the channel"), t!("Start a poll")), None);
+                    egui::Popup::menu(&plus).show(|ui| {
+                        if ui.button(format!("📁 {}", t!("Upload a file to the channel"))).clicked() {
+                            a.push(Action::Attach);
+                        }
+                        if ui.button(format!("📊 {}", t!("Start a poll"))).clicked() {
+                            a.push(poll);
+                        }
+                    });
+                } else {
+                    if matches!(target, TextTarget::Channel(_)) && icon_button(ui, "➕", t!("Upload a file to the channel"), None).clicked() {
+                        a.push(Action::Attach);
+                    }
+                    if can_poll && icon_button(ui, "📊", t!("Start a poll"), None).clicked() {
+                        a.push(poll);
+                    }
                 }
                 if can_images && icon_button(ui, "🖼", t!("Send an image (you can also paste one with Ctrl+V or drag it in)"), None).clicked() {
                     a.push(Action::PickImages(target));
@@ -4136,7 +4223,7 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                 let r = egui::ScrollArea::vertical().id_salt("chat_input_scroll").max_height(180.0).auto_shrink([true, true]).show(ui, |ui| ui.add(te)).inner;
                 // Ctrl+V with an image on the clipboard (screenshots, copied pictures). Checked
                 // every frame so a press is seen once (copied files give egui no event).
-                let ctrl_v = crate::gifs::ctrl_v_pressed();
+                let ctrl_v = crate::gifs::ctrl_v_pressed(window) && ui.input(|i| i.focused);
                 if can_images && (r.has_focus() || ui.ctx().memory(|m| m.focused().is_none())) {
                     let pasted: Vec<std::sync::Arc<egui::ColorImage>> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect());
                     let text_paste = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
@@ -4168,16 +4255,18 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                 // have it).
                 let mut gif_toggled = false;
                 let mut gif_rect = None;
+                let gifs_open = s.gif.open && s.gif.open_in == window;
                 if can_images {
                     let (grect, gb) = ui.allocate_exact_size(Vec2::new(34.0, 30.0), Sense::click());
-                    if gb.hovered() || s.gif.open {
+                    if gb.hovered() || gifs_open {
                         ui.painter().rect_filled(grect, CornerRadius::same(6), t.hover);
                     }
                     ui.painter().rect_stroke(grect.shrink2(Vec2::new(4.0, 7.0)), CornerRadius::same(3), Stroke::new(1.5, t.dim), egui::StrokeKind::Inside);
-                    ui.painter().text(grect.center(), Align2::CENTER_CENTER, "GIF", FontId::proportional(10.5), if s.gif.open || gb.hovered() { ui.visuals().strong_text_color() } else { t.dim });
+                    ui.painter().text(grect.center(), Align2::CENTER_CENTER, "GIF", FontId::proportional(10.5), if gifs_open || gb.hovered() { ui.visuals().strong_text_color() } else { t.dim });
                     if gb.on_hover_text(t!("GIFs")).clicked() {
-                        s.gif.open = !s.gif.open;
-                        if !s.gif.open {
+                        s.gif.open = !gifs_open;
+                        s.gif.open_in = window;
+                        if gifs_open {
                             s.gif.closed();
                         }
                         picker.open = false;
@@ -4194,7 +4283,9 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                 let toggled = eb.on_hover_text(t!("Emoji")).clicked();
                 if toggled {
                     picker.open = !picker.open;
-                    s.gif.closed();
+                    if gifs_open {
+                        s.gif.closed();
+                    }
                 }
                 let send = icon_button(ui, "➤", t!("Send"), Some(accent())).clicked();
                 // A message that is only a GIF link posts the GIF itself (this device downloads
@@ -4217,7 +4308,7 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                     anchor.min.y = bar_top;
                     emoji_picker(ui, anchor, picker, input, &settings.recent_emoji, a, toggled);
                 }
-                if let (true, Some(mut gr)) = (s.gif.open, gif_rect) {
+                if let (true, Some(mut gr)) = (s.gif.open && s.gif.open_in == window, gif_rect) {
                     gr.min.y = bar_top;
                     let caps = crate::gifs::Caps { library: gif_library, manage: can_add_gifs, bulk_ready: s.bulk_ready };
                     match crate::gifs::picker(ui, gr, &mut s.gif, &s.conn, caps, gif_toggled) {
@@ -4240,14 +4331,24 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
         ChatKey::Dm(id) => s.dms.get_mut(id).map(|d| &mut d.log),
     };
     let pins_open = &mut s.pins_open;
+    let mut read = false;
     egui::CentralPanel::default().frame(Frame::new().fill(t.inner(t.main)).inner_margin(Margin::symmetric(14, 4))).show(ui, |ui| {
-        pinned_bar(ui, &pins, pins_open, can_pin, target, a);
+        pinned_bar(ui, &pins, pins_open, can_pin, target, a, |ui, m, a| match poll_of(&s.polls, m.id) {
+            Some(key) => {
+                crate::polls::card(ui, &mut s.polls, key, poll_rights, &my_uid, a);
+                true
+            }
+            None => false,
+        });
         egui::ScrollArea::vertical().id_salt(format!("chat{:?}", s.tab)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let Some(log) = log else {
                 ui.label(RichText::new(t!("No messages yet.")).color(t.dim));
                 return;
             };
-            log.unread = 0;
+            if seen && log.unread > 0 {
+                log.unread = 0;
+                read = is_dm;
+            }
             if !matches!(target, TextTarget::Private(_) | TextTarget::Group(_)) {
                 if log.loading {
                     ui.horizontal(|ui| {
@@ -4288,11 +4389,14 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                         let can_del = m.id != 0 && (m.from_uid == my_uid || can_delete_others);
                         let editing_this = matches!(&s.editing, Some((tg, id, _)) if *tg == target && *id == m.id);
                         let edited = log.edited.get(&m.id).copied();
+                        let poll = poll_of(&s.polls, m.id);
                         let bg = ui.painter().add(egui::Shape::Noop);
                         let r = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| if grouped {
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_space(44.0);
-                                if editing_this {
+                                if let Some(key) = poll {
+                                    crate::polls::card(ui, &mut s.polls, key, poll_rights, &my_uid, a);
+                                } else if editing_this {
                                     ui.vertical(|ui| edit_box(ui, &mut s.editing, a));
                                 } else {
                                     message_body(ui, &mut s.images, &s.conn, s.bulk_ready, &m.text, t.dim, (m.id, m.ts), previews, a);
@@ -4310,7 +4414,9 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                                         ui.label(RichText::new(&m.from_name).strong().color(name_color(&m.from_uid)));
                                         ui.label(RichText::new(fmt_day_time(m.ts)).small().color(t.dim));
                                     });
-                                    if editing_this {
+                                    if let Some(key) = poll {
+                                        crate::polls::card(ui, &mut s.polls, key, poll_rights, &my_uid, a);
+                                    } else if editing_this {
                                         edit_box(ui, &mut s.editing, a);
                                     } else {
                                         message_body(ui, &mut s.images, &s.conn, s.bulk_ready, &m.text, t.dim, (m.id, m.ts), previews, a);
@@ -4320,12 +4426,15 @@ fn chat_area(s: &mut Session, a: &mut Vec<Action>, input: &mut String, settings:
                             })
                         });
                         let pin = (can_pin && m.id != 0).then(|| pinned_ids.contains(&m.id));
-                        message_actions(ui, &r.response, bg, m, target, can_del, pin, editable(m) && !editing_this, a);
+                        message_actions(ui, &r.response, bg, m, target, can_del, pin, editable(m, poll.is_some()) && !editing_this, a);
                     }
                 }
             }
         });
     });
+    if read {
+        s.save_unread();
+    }
 }
 
 // ---------------------------------------------------------------- calls
@@ -4786,6 +4895,15 @@ pub fn apply(app: &mut VoxaApp, a: Action) {
                 }
             }
         }
+        Action::OpenChat(id) => {
+            let popped = app.settings.dm_window;
+            let Some(s) = app.sess.as_mut().filter(|s| id < s.dms.len()) else { return };
+            show_dm(s, id, popped);
+            if !popped {
+                app.show_main_view();
+            }
+        }
+        Action::Inbox => app.dlg.inbox = if app.dlg.inbox.is_some() { None } else { app.sess.as_ref().map(Session::inbox_tab) },
         Action::SetTab(k) => {
             if let Some(s) = &mut app.sess {
                 s.tab = k;
@@ -5061,19 +5179,35 @@ pub fn apply(app: &mut VoxaApp, a: Action) {
         }
         Action::PlayVideo(v, title) => app.player.play(v, title),
         Action::PickImages(target) => {
-            let files = crate::files::pick(crate::files::PickKind::Images(target), "Send images", crate::chat_images::IMAGE_EXTENSIONS, true, false);
+            // Android answers later, when another chat may be open: a person is kept by ID.
+            let person = app.sess.as_ref().and_then(|s| match (target, s.tab) {
+                (TextTarget::Private(_), ChatKey::Dm(id)) => s.dms.get(id).map(|d| d.uid.clone()),
+                _ => None,
+            });
+            let kind = person.map(crate::files::PickKind::DmImages).unwrap_or(crate::files::PickKind::Images(target));
+            let files = crate::files::pick(kind, "Send images", crate::chat_images::IMAGE_EXTENSIONS, true, false);
             for f in files.unwrap_or_default() {
                 apply(app, Action::SendImage(target, crate::chat_images::ImageSource::File(f)));
             }
         }
         Action::SendImage(target, src) => {
+            use crate::chat_images::SendTo;
             let Some(s) = &mut app.sess else { return };
+            let to = match (target, s.tab) {
+                (TextTarget::Private(_), ChatKey::Dm(id)) if id < s.dms.len() => match s.dm_online(id) {
+                    Some(client) => SendTo::Chat(TextTarget::Private(client)),
+                    None => SendTo::Offline(s.dms[id].uid.clone()),
+                },
+                _ => SendTo::Chat(target),
+            };
             if !s.supports("1.5.0") {
                 s.log(EventKind::Error, t!("This server can't store images yet - it needs Voxa Server 1.5.0 or newer."));
+            } else if matches!(to, SendTo::Offline(_)) && !s.supports("1.33.0") {
+                s.log(EventKind::Error, t!("They are offline: this server cannot keep pictures for later (it needs Voxa Server 1.33.0)."));
             } else if !s.bulk_ready {
                 s.log(EventKind::Error, t!("The file connection isn't ready yet - try again in a moment."));
             } else {
-                s.images.send(s.conn.bulk_tx.clone(), target, src);
+                s.images.send(s.conn.bulk_tx.clone(), to, src);
             }
         }
         Action::Attach => {

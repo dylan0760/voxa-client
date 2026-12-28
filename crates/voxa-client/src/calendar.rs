@@ -18,7 +18,7 @@ use crate::app::Session;
 use crate::ui::{accent, theme, GREEN, YELLOW};
 #[path = "calendar/invitations.rs"]
 mod invitations;
-pub use invitations::invitations_window;
+pub use invitations::{invitation_card, open_event, Answer, PeoplePicker};
 use invitations::InvitePicker;
 
 #[derive(Clone, Debug, Default)]

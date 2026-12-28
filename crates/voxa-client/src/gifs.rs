@@ -80,6 +80,9 @@ impl List {
 #[derive(Default)]
 pub struct GifState {
     pub open: bool,
+    /// The window the picker is open in (the main window or the Messages window): what is
+    /// picked goes to the chat shown there.
+    pub open_in: egui::ViewportId,
     pub tab: Tab,
     /// The server answered which service it searches (1.27.0+): Some(name), or None
     /// when it has none. Outer None: an older server (no GIF search at all).
@@ -984,21 +987,20 @@ pub fn clipboard_gifs() -> Option<Pasted> {
 }
 
 /// Ctrl+V while the message box has focus (also when the clipboard holds only files,
-/// which gives egui no paste event at all).
+/// which gives egui no paste event at all). Seen once by each window that asks.
 #[cfg(windows)]
-pub fn ctrl_v_pressed() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
+pub fn ctrl_v_pressed(window: egui::ViewportId) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_V};
-    static WAS_DOWN: AtomicBool = AtomicBool::new(false);
+    static WAS_DOWN: std::sync::LazyLock<Mutex<HashMap<egui::ViewportId, bool>>> = std::sync::LazyLock::new(Default::default);
     // SAFETY: plain Win32 calls without pointers.
     let (ctrl, v) = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_V.0 as i32) < 0) };
     let down = ctrl && v;
-    let was = WAS_DOWN.swap(down, Ordering::Relaxed);
+    let was = WAS_DOWN.lock().insert(window, down).unwrap_or(false);
     down && !was
 }
 
 #[cfg(not(windows))]
-pub fn ctrl_v_pressed() -> bool {
+pub fn ctrl_v_pressed(_window: egui::ViewportId) -> bool {
     false
 }
 

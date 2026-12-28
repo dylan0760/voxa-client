@@ -353,6 +353,15 @@ pub struct Session {
     pub invitation_status: Option<(String, Instant)>,
     /// Events I was already reminded of (calendar, event: each calendar counts its own).
     pub reminded: HashSet<(ChannelId, EventId)>,
+    /// Polls (servers 1.33.0+), and invitations to them.
+    pub polls: crate::polls::Polls,
+    /// Something new for the Inbox, announced next to its button for a moment.
+    pub note: Option<crate::inbox::Note>,
+    /// Unread messages from last time in conversations that were not opened since.
+    pub unread_before: BTreeMap<String, usize>,
+    /// The chat of the main window can be seen: not hidden in the tray, minimized, or
+    /// behind Home, a calendar or a video.
+    pub chat_seen: bool,
     pub welcomed: bool,
     pub me: ClientId,
     pub my_uid: String,
@@ -569,6 +578,7 @@ impl Session {
             known = st.name;
             log.lines = st.messages.into_iter().map(ChatLine::Msg).collect();
         }
+        log.unread = self.unread_before.remove(uid).unwrap_or(0).min(log.lines.len());
         let name = if name.is_empty() { known } else { name.to_string() };
         self.dms.push(Dm { uid: uid.to_string(), name, log, open: true, group: None, left: false });
         self.dms.len() - 1
@@ -599,16 +609,18 @@ impl Session {
     /// Windows does: minimized and flashing in the taskbar, never in front of your game.
     /// Returns whether to play the message sound: only when the window is minimized or
     /// not open (with chat tabs: unless the conversation is the open tab).
-    pub fn dm_arrived(&mut self, id: DmId, from_me: bool, popped: bool, busy: bool, main_shown: bool) -> bool {
-        let w = &mut self.dm_win;
+    pub fn dm_arrived(&mut self, id: DmId, from_me: bool, popped: bool, busy: bool) -> bool {
+        let w = &self.dm_win;
         let visible = w.open && !w.minimized;
-        // With chat tabs, the open tab only counts as read while the main window is shown.
-        let viewing = if popped { visible && w.sel == Some(id) } else { main_shown && self.tab == ChatKey::Dm(id) };
+        // With chat tabs, the open tab only counts as read while it can be seen.
+        let viewing = if popped { visible && w.sel == Some(id) } else { self.chat_seen && self.tab == ChatKey::Dm(id) };
         if !viewing {
             if let Some(d) = self.dms.get_mut(id) {
                 d.log.unread += 1;
+                self.save_unread();
             }
         }
+        let w = &mut self.dm_win;
         if from_me {
             return false;
         }
@@ -633,6 +645,16 @@ impl Session {
     pub fn group_index(&self, id: GroupChatId) -> Option<DmId> {
         let uid = group_uid(id);
         self.dms.iter().position(|d| d.uid == uid)
+    }
+
+    /// Pictures and GIFs can be sent in this conversation. For someone who is offline they
+    /// wait on the server, like messages (servers 1.33.0+).
+    pub fn dm_takes_images(&self, id: DmId) -> bool {
+        match self.dms.get(id) {
+            Some(d) if d.group.is_some() => self.supports("1.19.0") && !d.left,
+            Some(_) => self.dm_online(id).is_some() || self.supports("1.33.0"),
+            None => false,
+        }
     }
 
     /// What an identity is playing, from whichever of its sessions reports it.
@@ -971,6 +993,8 @@ pub struct VoxaApp {
     /// Phones (Android): the side panel slid over the chat, like Discord (channels on the
     /// left, info / people on the right).
     pub mobile_drawer: crate::ui::Drawer,
+    /// Where the Inbox button was drawn: the Inbox opens next to it.
+    pub inbox_button: egui::Rect,
     /// Phones: what the last frame had, to follow along (joining a channel or opening a
     /// conversation shows its chat; picking someone shows their info).
     pub mobile_seen: Option<(ChannelId, ChatKey, Selection)>,
@@ -1083,6 +1107,7 @@ impl VoxaApp {
             home: false,
             show_members: true,
             mobile_drawer: Default::default(),
+            inbox_button: egui::Rect::ZERO,
             mobile_seen: None,
             mobile_swiped: false,
             #[cfg(target_os = "android")]
@@ -1275,7 +1300,7 @@ impl VoxaApp {
                         let target = TextTarget::Channel(s.my_channel());
                         s.conn.send(C2S::SendText { target, text: "https://www.tiktok.com/@scout2015/video/6718335390845095173".into() });
                         s.conn.send(C2S::SendText { target, text: "https://x.com/jack/status/20".into() });
-                        s.images.send(s.conn.bulk_tx.clone(), target, crate::chat_images::ImageSource::File(p));
+                        s.images.send(s.conn.bulk_tx.clone(), crate::chat_images::SendTo::Chat(target), crate::chat_images::ImageSource::File(p));
                         STEP.store(1, Relaxed);
                     }
                     // An admin adds the GIF to the server's library (the bulk upload).
@@ -1986,6 +2011,11 @@ impl VoxaApp {
                     });
                 }
             },
+            // The person may have come online or gone since the picker opened.
+            C2S::SendGif { target: TextTarget::Private(_), id: gif } => match s.dm_online(id) {
+                Some(client) => s.conn.send(C2S::SendGif { target: TextTarget::Private(client), id: gif }),
+                None => s.conn.send(C2S::SendGifTo { uid: s.dms[id].uid.clone(), id: gif }),
+            },
             C2S::DeleteMessage { target: TextTarget::Private(_) | TextTarget::Group(_), id: msg } => {
                 s.dms[id].log.lines.retain(|l| !matches!(l, ChatLine::Msg(x) if x.id == msg));
                 s.dm_save(id);
@@ -1993,7 +2023,9 @@ impl VoxaApp {
             C2S::ClearChat(TextTarget::Private(_) | TextTarget::Group(_)) => {
                 let name = s.dm_name(id);
                 s.dms[id].log.lines.clear();
+                s.dms[id].log.unread = 0;
                 crate::dm_store::delete(&s.server_key, &s.dms[id].uid);
+                s.save_unread();
                 s.dms[id].log.lines.push(ChatLine::Event { ts: now_unix(), text: tf!("Your conversation with {name} was deleted from this PC"; name = name), kind: EventKind::Info });
             }
             other => s.conn.send(other),
@@ -2064,6 +2096,10 @@ impl VoxaApp {
             calendar_asked: None,
             cal_ui: Default::default(),
             reminded: HashSet::new(),
+            polls: Default::default(),
+            note: None,
+            unread_before: BTreeMap::new(),
+            chat_seen: false,
             welcomed: false,
             me: 0,
             my_uid: String::new(),
@@ -2568,6 +2604,7 @@ impl VoxaApp {
                 crate::avatars::set_local(&s.my_uid, ident.avatar_color, ident.avatar_bytes());
                 // Direct messages are kept per server, under its verified fingerprint.
                 s.server_key = self.settings.known_servers.get(&s.req.address).cloned().unwrap_or_default();
+                s.restore_unread();
                 s.channels = channels.into_iter().map(|c| (c.id, c)).collect();
                 s.clients = clients.into_iter().map(|c| (c.id, c)).collect();
                 s.groups = groups.into_iter().map(|g| (g.id, g)).collect();
@@ -2734,7 +2771,8 @@ impl VoxaApp {
             }
             S2C::DmBlocks(list) => s.blocks = list,
             S2C::OfflineVideoSent { uid, text, ts } => {
-                let name = s.people.iter().find(|p| p.uid == uid).map(|p| p.nickname.clone()).unwrap_or_else(|| uid.clone());
+                // Without a name the conversation keeps the one it has.
+                let name = s.people.iter().find(|p| p.uid == uid).map(|p| p.nickname.clone()).unwrap_or_default();
                 let id = s.dm_open(&uid, &name);
                 s.dm_push(
                     id,
@@ -2769,6 +2807,7 @@ impl VoxaApp {
                     s.channels.remove(&id);
                     s.channel_logs.remove(&id);
                     s.calendars.remove(&id);
+                    s.polls.retain(|k| k.0 != id);
                     if s.selected == Selection::Channel(id) {
                         s.selected = Selection::Server;
                     }
@@ -2794,6 +2833,7 @@ impl VoxaApp {
             }
             S2C::ChannelDeleted(id) => {
                 s.calendars.remove(&id);
+                s.polls.retain(|k| k.0 != id);
                 if let Some(c) = s.channels.remove(&id) {
                     s.log(EventKind::Info, tf!("Channel \"{}\" was deleted", c.name));
                 }
@@ -2856,6 +2896,7 @@ impl VoxaApp {
                         if my_channel != NO_CHANNEL {
                             s.calendars.remove(&my_channel);
                         }
+                        s.polls.moved_to(channel);
                     }
                     match by {
                         Some(by) => s.log(EventKind::Warn, tf!("You were moved to \"{cname}\" by {by}"; cname = cname, by = by)),
@@ -2950,7 +2991,7 @@ impl VoxaApp {
                     }
                     let id = s.dm_open(&uid, &name);
                     s.dm_push(id, msg);
-                    if s.dm_arrived(id, from_me, self.settings.dm_window, self.settings.presence == Presence::Busy, !self.hidden) {
+                    if s.dm_arrived(id, from_me, self.settings.dm_window, self.settings.presence == Presence::Busy) {
                         shared.play_tones(MESSAGE_TONES);
                     }
                     return;
@@ -2965,7 +3006,7 @@ impl VoxaApp {
                     s.dms[id].open = true;
                     let from_me = msg.from_uid == s.my_uid;
                     s.dm_push(id, msg);
-                    if s.dm_arrived(id, from_me, self.settings.dm_window, self.settings.presence == Presence::Busy, !self.hidden) {
+                    if s.dm_arrived(id, from_me, self.settings.dm_window, self.settings.presence == Presence::Busy) {
                         shared.play_tones(MESSAGE_TONES);
                     }
                     return;
@@ -2986,49 +3027,47 @@ impl VoxaApp {
             S2C::EventInvitations(mut list) => {
                 list.truncate(MAX_EVENT_INBOX);
                 list.retain(|i| !s.blocks.contains(&i.from_uid) && i.from_uid != s.my_uid);
-                let new = list.iter().any(|i| !s.invitations.contains(i));
+                let new: Vec<String> = list.iter().filter(|i| !s.invitations.contains(i)).map(|i| tf!("{} invited you to an event", i.from_name)).collect();
                 s.invitations = list;
-                if s.invitations.is_empty() {
-                    self.dlg.invitations = false;
-                } else if new {
-                    self.dlg.invitations = true;
-                    if self.settings.presence != Presence::Busy {
-                        shared.play_tones(MESSAGE_TONES);
-                        self.want_show = true;
-                        self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-                    }
+                self.inbox_news(crate::inbox::Tab::Invites, new);
+            }
+            S2C::PollInvitations(mut list) => {
+                list.truncate(MAX_EVENT_INBOX);
+                list.retain(|i| !s.blocks.contains(&i.from_uid) && i.from_uid != s.my_uid);
+                let known = std::mem::replace(&mut s.polls.invitations, list);
+                let new: Vec<String> = s.polls.invitations.iter().filter(|i| !known.contains(i) && s.polls.awaits_me(i)).map(|i| tf!("{} invited you to a poll", i.from_name)).collect();
+                let here = s.my_channel();
+                s.polls.moved_to(here);
+                self.inbox_news(crate::inbox::Tab::Invites, new);
+            }
+            S2C::Polls(list) => s.polls.update(list),
+            S2C::PollVoters { channel, id, voters } => {
+                let key = (channel, id);
+                if let (Some(d), Some(p)) = (self.dlg.poll_voters.as_mut().filter(|d| d.key == key), s.polls.get(key)) {
+                    d.fill(p, voters);
                 }
             }
             S2C::EventInvitesSent { sent, skipped } => {
                 let text = tf!("Invitations sent: {} · skipped: {}", sent, skipped);
                 s.log(if skipped == 0 { EventKind::Good } else { EventKind::Warn }, text.clone());
+                // Calendars show it themselves; for a poll it goes next to the Inbox button.
+                if !s.calendar_open && !s.server_calendar_open {
+                    s.announce(None, text.clone());
+                }
                 s.invitation_status = Some((text, Instant::now()));
             }
             S2C::OfflineMessages(msgs) => {
                 let n = msgs.len();
-                let mut summary: Vec<crate::dialogs::OfflineSender> = Vec::new();
-                for m in &msgs {
-                    let last = voxa_proto::ImageRef::parse(&m.text).map(|r| format!("📷 {}", r.name)).unwrap_or_else(|| m.text.clone());
-                    match summary.iter_mut().find(|x| x.uid == m.from_uid) {
-                        Some(x) => {
-                            x.count += 1;
-                            x.last = last;
-                        }
-                        None => summary.push(crate::dialogs::OfflineSender { uid: m.from_uid.clone(), name: m.from_name.clone(), count: 1, last }),
-                    }
-                }
                 for m in msgs {
                     let id = s.dm_open(&m.from_uid, &m.from_name);
                     let msg = ChatMessage { id: 0, target: TextTarget::Private(0), from: None, from_uid: m.from_uid, from_name: m.from_name, ts: m.ts, text: m.text };
                     s.dm_push(id, msg);
                     s.dms[id].log.unread += 1;
                 }
-                s.log(EventKind::Good, tf!("{n} direct message(s) arrived while you were away"; n = n));
-                shared.play_tones(&[(880.0, 60), (1175.0, 80)]);
-                // Pop up who wrote, so nobody misses them.
-                self.dlg.offline = Some(summary);
-                self.want_show = true;
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                s.save_unread();
+                let text = tf!("{n} direct message(s) arrived while you were away"; n = n);
+                s.log(EventKind::Good, text.clone());
+                self.inbox_news(crate::inbox::Tab::Messages, vec![text]);
             }
             S2C::MessageEdited { target, id, text, edited_at } => {
                 if let Some(log) = s.log_for(target) {
@@ -3096,8 +3135,11 @@ impl VoxaApp {
             S2C::BannedHardware(ids) => s.hw_bans = ids.into_iter().collect(),
             S2C::GroupChats(list) => {
                 for info in list {
-                    s.group_conv(info, false);
+                    let id = s.group_conv(info, false);
+                    s.dms[id].open |= s.dms[id].log.unread > 0;
                 }
+                // What is left was in chats that are gone.
+                s.unread_before.clear();
             }
             S2C::GroupChatUpdated(info) => {
                 let known = s.group_index(info.id).is_some();
@@ -3212,6 +3254,9 @@ impl VoxaApp {
                 if let Some(p) = s.pins.get_mut(&target) {
                     p.retain(|x| x.message.id != id);
                 }
+                if let TextTarget::Channel(ch) = target {
+                    s.polls.retain(|k| k != (ch, id));
+                }
             }
             S2C::Poked { from, from_name, message } => {
                 let _ = from;
@@ -3276,6 +3321,9 @@ impl VoxaApp {
             }
             S2C::ChatCleared { target, by } => {
                 s.pins.remove(&target);
+                if let TextTarget::Channel(ch) = target {
+                    s.polls.retain(|k| k.0 != ch);
+                }
                 let log = match target {
                     TextTarget::Server => Some(&mut s.server_log),
                     TextTarget::Channel(ch) => s.channel_logs.get_mut(&ch),
@@ -3328,6 +3376,27 @@ impl VoxaApp {
             }
         }
         self.update_voice_flags();
+    }
+
+    /// Something new is waiting in the Inbox: counted on its button, and unless I am busy
+    /// announced next to it with a sound.
+    fn inbox_news(&mut self, tab: crate::inbox::Tab, lines: Vec<String>) {
+        let Some(s) = self.sess.as_mut().filter(|_| !lines.is_empty() && self.settings.presence != Presence::Busy) else { return };
+        for line in lines {
+            s.announce(Some(tab), line);
+        }
+        self.voice_shared.play_tones(MESSAGE_TONES);
+        self.want_show = true;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+    }
+
+    /// Brings the chat or calendar of the server into view: from Home, a full-screen
+    /// stream or video, or a side panel of a phone.
+    pub fn show_main_view(&mut self) {
+        self.home = false;
+        self.mobile_drawer = crate::ui::Drawer::None;
+        self.fullscreen_stream = None;
+        self.player.full = false;
     }
 
     /// Queues a file upload into `dir` of a channel (started by `pump_transfers`).
@@ -3581,6 +3650,11 @@ impl VoxaApp {
     /// transfers. Runs before every frame, while the window is hidden in the tray, and on
     /// Android while Voxa is in the background.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        let covered = self.home || self.fullscreen_stream.is_some() || (self.player.full && self.player.video.is_some());
+        let seen = !self.hidden && !self.background && !covered && ctx.input(|i| i.viewport().visible()) != Some(false);
+        if let Some(s) = &mut self.sess {
+            s.chat_seen = seen && !s.calendar_open && !s.server_calendar_open;
+        }
         self.process_events();
         if let Some(s) = self.sess.as_mut().filter(|s| s.welcomed && s.supports("1.31.0")) {
             s.direct.tick(&s.conn, ctx);

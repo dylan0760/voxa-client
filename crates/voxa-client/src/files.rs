@@ -12,6 +12,8 @@ use voxa_proto::TextTarget;
 pub enum PickKind {
     /// Pictures to send to a chat.
     Images(TextTarget),
+    /// Pictures to send to a person (by their unique ID), online or not.
+    DmImages(String),
     /// Files to upload to your channel (the ➕ next to the message box).
     Attach,
     /// Files / a folder to upload in the channel's file browser.
@@ -153,7 +155,7 @@ mod browser {
     static DONE: Mutex<Option<(PickKind, Vec<PathBuf>)>> = Mutex::new(None);
 
     pub fn open(kind: PickKind, title: &str, exts: &[&str], multiple: bool, folder: bool) {
-        let start = if matches!(kind, PickKind::Images(_) | PickKind::Avatar) { format!("{ROOT}/DCIM") } else { format!("{ROOT}/Download") };
+        let start = if matches!(kind, PickKind::Images(_) | PickKind::DmImages(_) | PickKind::Avatar) { format!("{ROOT}/DCIM") } else { format!("{ROOT}/Download") };
         let dir = if Path::new(&start).is_dir() { PathBuf::from(start) } else { PathBuf::from(ROOT) };
         *OPEN.lock() = Some(Browser {
             kind,
